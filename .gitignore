@@ -1,0 +1,11 @@
+.env*
+*.pem
+*.key
+secrets/
+keys/
+data/
+logs/
+snapshots/
+*.log
+*.db*
+*.sqlite*
