@@ -2,8 +2,6 @@ package main
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
-	"fmt"
 	"maps"
 	"net/http"
 	"os"
@@ -146,11 +144,6 @@ func TestReconfigure(t *testing.T) {
 		}
 		write("keys/"+name+".key", key)
 	}
-	permit := func(permissions string) {
-		data := fmt.Sprintf(`{%s,"operators":[{"id":"test","sha256":"%x","admin":true}]}`, permissions, sha256.Sum256([]byte("test")))
-		write("keys/operators.json", []byte(data))
-	}
-	permit(`"audit":false`)
 	const active = "active: true\nsession_header: X-Session-ID\n"
 	var reg hostRegistration
 	invoke(t, pluginabi.MethodPluginRegister, configRequest(active), &reg)
@@ -163,22 +156,29 @@ func TestReconfigure(t *testing.T) {
 		t.Fatal("invalid active capabilities or audit default")
 	}
 	current := state.current
+	keyPath := filepath.Join(root, "keys", "audit.key")
+	if err := os.Chmod(keyPath, 0000); err != nil {
+		t.Fatal(err)
+	}
 	invoke(t, pluginabi.MethodPluginReconfigure, configRequest(active), &reg)
 	if state.current != current {
 		t.Fatal("repeated registration recreated the guard")
 	}
 	audit := configRequest(active + "audit: true")
-	if err := rpc(t, pluginabi.MethodPluginReconfigure, audit, &reg); err == nil || state.current != current {
-		t.Fatal("audit enabled without permission")
-	}
-	permit(`"audit":true`)
 	if err := rpc(t, pluginabi.MethodPluginReconfigure, audit, &reg); err == nil || state.current != current || state.cfg.Audit {
-		t.Fatal("legacy permission enabled original snapshots or replaced the guard")
+		t.Fatal("failed reconfiguration replaced the guard")
 	}
-	permit(`"audit":true,"original":true`)
+	if err := os.Chmod(keyPath, 0600); err != nil {
+		t.Fatal(err)
+	}
 	invoke(t, pluginabi.MethodPluginReconfigure, audit, &reg)
 	if state.current == current || !state.cfg.Audit {
 		t.Fatal("audit reconfiguration failed")
+	}
+	current = state.current
+	invoke(t, pluginabi.MethodPluginReconfigure, configRequest(active+"audit: false"), &reg)
+	if state.current == current || state.cfg.Audit || !state.cfg.Active {
+		t.Fatal("disabling audit failed")
 	}
 
 	var resp api.RequestInterceptResponse

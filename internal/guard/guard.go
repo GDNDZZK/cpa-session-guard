@@ -27,7 +27,6 @@ const (
 type Guard struct {
 	cfg     Config
 	backend Backend
-	actors  map[[32]byte]Actor
 
 	mu      sync.Mutex
 	pending map[string]*pendingTurn
@@ -65,21 +64,15 @@ func New(cfg Config) (*Guard, error) {
 		return nil, ErrInvalid
 	}
 	switch http.CanonicalHeaderKey(cfg.SessionHeader) {
-	case "Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", operatorHeader:
+	case "Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-Guard-Operator", "X-Management-Key":
 		return nil, ErrInvalid
 	}
-	actors, allowed, err := loadActors(cfg.Root)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.Audit && !allowed {
-		return nil, ErrDenied
-	}
+
 	backend, err := Open(cfg)
 	if err != nil {
 		return nil, err
 	}
-	g.actors, g.backend = actors, backend
+	g.backend = backend
 	g.pending = make(map[string]*pendingTurn)
 	g.stop = make(chan struct{})
 	g.worker.Go(g.reap)

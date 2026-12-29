@@ -16,7 +16,6 @@ const (
 	defaultPageSize = 50
 	maxPageSize     = 100
 	warningLimit    = 1024
-	viewAction      = "view_snapshot"
 )
 
 func (s *Store) prune(tx *sql.Tx, limit int) error {
@@ -43,10 +42,7 @@ func eventCursor(e Event) string {
 	return strconv.FormatInt(e.At.UnixMicro(), 10) + "." + strconv.FormatInt(e.ID, 10)
 }
 
-func (s *Store) List(a Actor, q Filter) (Page, error) {
-	if a.ID == "" {
-		return Page{}, ErrDenied
-	}
+func (s *Store) List(q Filter) (Page, error) {
 	if q.Limit == 0 {
 		q.Limit = defaultPageSize
 	}
@@ -118,23 +114,13 @@ func (s *Store) List(a Actor, q Filter) (Page, error) {
 	return page, nil
 }
 
-func logManagement(tx *sql.Tx, actor, requestID, action string, target int64, preview []byte, result error) error {
-	if actor == "" {
-		actor = "anonymous"
-	}
+func logManagement(tx *sql.Tx, requestID, action string, preview []byte, result error) error {
 	var outcome string
 	switch result {
 	case nil:
 		outcome = "success"
 	case ErrUnavailable:
 		outcome = "unavailable"
-		if action == viewAction {
-			outcome = "decrypt_error"
-		}
-	case ErrDenied:
-		outcome = "denied"
-	case ErrGone:
-		outcome = "gone"
 	case ErrInvalid:
 		outcome = "invalid"
 	case ErrConflict:
@@ -142,25 +128,20 @@ func logManagement(tx *sql.Tx, actor, requestID, action string, target int64, pr
 	default:
 		return result // SQL failure: roll back, not a business refusal.
 	}
-	_, err := tx.Exec(`INSERT INTO audit_events(at,flag_id,version_id,target_version_id,request_id,event_type,
-		action,reason,source,actor,result,preview_hash) VALUES (?,
-		(SELECT flag_id FROM context_versions WHERE id=?),(SELECT id FROM context_versions WHERE id=?),
-		NULLIF(?,0),?,'management',?,?,'management',?,?,?)`,
-		time.Now().UnixMicro(), target, target, target, requestID, action, outcome, actor, outcome, preview)
+	_, err := tx.Exec(`INSERT INTO audit_events(at,request_id,event_type,action,reason,source,result,preview_hash)
+		VALUES (?,?,'management',?,?,'management',?,?)`,
+		time.Now().UnixMicro(), requestID, action, outcome, outcome, preview)
 	return err
 }
 
-func (s *Store) decrypt(tx *sql.Tx, a Actor, id int64) ([]byte, error) {
-	if a.ID == "" || !a.View {
-		return nil, ErrDenied
-	}
+func (s *Store) View(id int64) (json.RawMessage, error) {
 	if id <= 0 {
 		return nil, ErrInvalid
 	}
 	var requestID, keyID string
 	var format int
 	var nonce, ciphertext []byte
-	err := tx.QueryRow(`SELECT v.first_request_id,s.format,s.key_id,s.nonce,s.ciphertext
+	err := s.db.QueryRow(`SELECT v.first_request_id,s.format,s.key_id,s.nonce,s.ciphertext
 		FROM context_versions v JOIN audit_snapshots s ON v.id=s.version_id WHERE v.id=?`, id).
 		Scan(&requestID, &format, &keyID, &nonce, &ciphertext)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -173,20 +154,6 @@ func (s *Store) decrypt(tx *sql.Tx, a Actor, id int64) ([]byte, error) {
 		return nil, ErrUnavailable
 	}
 	return s.unseal(id, requestID, nonce, ciphertext)
-}
-
-func (s *Store) View(a Actor, id int64, requestID string) (json.RawMessage, error) {
-	var plain []byte
-	var result error
-	err := s.write(func(tx *sql.Tx) error {
-		plain, result = s.decrypt(tx, a, id)
-		return logManagement(tx, a.ID, requestID, viewAction, id, nil, result)
-	})
-	if err != nil {
-		clear(plain)
-		return nil, err
-	}
-	return plain, result
 }
 
 func validSettings(p Settings) bool {
@@ -227,10 +194,7 @@ func previewSettings(tx *sql.Tx, settings Settings) (Preview, error) {
 	return p, err
 }
 
-func (s *Store) configure(tx *sql.Tx, a Actor, op string, p Preview) (Preview, []byte, error) {
-	if a.ID == "" || !a.Admin {
-		return Preview{}, nil, ErrDenied
-	}
+func (s *Store) configure(tx *sql.Tx, op string, p Preview) (Preview, []byte, error) {
 	current, err := readSettings(tx)
 	if err != nil {
 		return Preview{}, nil, err
@@ -263,8 +227,8 @@ func (s *Store) configure(tx *sql.Tx, a Actor, op string, p Preview) (Preview, [
 			return Preview{}, nil, ErrConflict
 		}
 		var confirmed []byte
-		err := tx.QueryRow(`SELECT preview_hash FROM audit_events WHERE actor=? AND preview_hash IS NOT NULL
-			ORDER BY id DESC LIMIT 1`, a.ID).Scan(&confirmed)
+		err := tx.QueryRow(`SELECT preview_hash FROM audit_events WHERE actor='' AND preview_hash IS NOT NULL
+			ORDER BY id DESC LIMIT 1`).Scan(&confirmed)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return Preview{}, nil, err
 		}
@@ -287,7 +251,7 @@ func (s *Store) configure(tx *sql.Tx, a Actor, op string, p Preview) (Preview, [
 	return state, nil, err
 }
 
-func (s *Store) Configure(a Actor, op string, p Preview, requestID string) (Preview, error) {
+func (s *Store) Configure(op string, p Preview, requestID string) (Preview, error) {
 	if op != "read" && op != "preview" && op != "save" {
 		return Preview{}, ErrInvalid
 	}
@@ -295,8 +259,8 @@ func (s *Store) Configure(a Actor, op string, p Preview, requestID string) (Prev
 	var result error
 	err := s.write(func(tx *sql.Tx) error {
 		var digest []byte
-		out, digest, result = s.configure(tx, a, op, p)
-		return logManagement(tx, a.ID, requestID, op, 0, digest, result)
+		out, digest, result = s.configure(tx, op, p)
+		return logManagement(tx, requestID, op, digest, result)
 	})
 	if err != nil {
 		return Preview{}, err

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,7 @@ const (
 	pluginID       = "cpa-session-guard"
 	page           = "/v0/resource/plugins/" + pluginID + "/page"
 	api            = "/v8/management/plugin-routes/" + pluginID + "/session-guard/api"
+	apiV0          = "/v0/management/session-guard/api"
 	jsonType       = "application/json"
 	sseType        = "text/event-stream"
 	primarySession = "session-synthetic-http"
@@ -76,13 +78,13 @@ var (
 )
 
 type host struct {
-	t                           *testing.T
-	dir, upstream, url          string
-	root, admin, viewer, digest string
-	generation                  uint64
-	calls                       atomic.Int64
-	reply                       atomic.Value
-	client                      http.Client
+	t                  *testing.T
+	dir, upstream, url string
+	root, digest       string
+	generation         uint64
+	calls              atomic.Int64
+	reply              atomic.Value
+	client             http.Client
 }
 
 func check(t *testing.T, err error) {
@@ -122,19 +124,12 @@ func (h *host) install() {
 	check(t, os.MkdirAll(keys, 0700))
 	check(t, os.Mkdir(dataDir, 0700))
 	check(t, os.WriteFile(filepath.Join(dataDir, "initialize"), nil, 0600))
-	freshKey := func() []byte {
+	for _, name := range []string{"index.key", "audit.key"} {
 		key := make([]byte, 32)
 		_, err := rand.Read(key)
 		check(t, err)
-		return key
+		check(t, os.WriteFile(filepath.Join(keys, name), key, 0600))
 	}
-	for _, name := range []string{"index.key", "audit.key"} {
-		check(t, os.WriteFile(filepath.Join(keys, name), freshKey(), 0600))
-	}
-	h.admin = fmt.Sprintf("%x", freshKey())
-	h.viewer = fmt.Sprintf("%x", freshKey())
-	operators := fmt.Sprintf(`{"audit":true,"original":true,"operators":[{"id":"admin","admin":true,"sha256":"%x"},{"id":"reader","view":true,"sha256":"%x"}]}`, sha256.Sum256([]byte(h.admin)), sha256.Sum256([]byte(h.viewer)))
-	check(t, os.WriteFile(filepath.Join(keys, "operators.json"), []byte(operators), 0600))
 }
 
 func (h *host) serveCodex(w http.ResponseWriter, r *http.Request) {
@@ -257,7 +252,7 @@ func (h *host) start(enabled bool) func() {
 
 func (h *host) checkPrivate(data []byte, source string) {
 	h.t.Helper()
-	markers := []string{promptMarker, system, primarySession, hidden, cookie, failureMessage, accessKey, managementKey, h.admin, h.viewer, partial}
+	markers := []string{promptMarker, system, primarySession, hidden, cookie, failureMessage, accessKey, managementKey, partial}
 	for _, marker := range markers {
 		if bytes.Contains(data, []byte(marker)) {
 			h.t.Errorf("plaintext test data in %s", source)
@@ -408,26 +403,65 @@ func (h *host) inspect(enabled bool) uint64 {
 	return p.Generation
 }
 
-func (h *host) adminCall(operator, body string) result {
-	return h.request(api, managementKey, body, map[string]string{
-		"X-Guard-Operator":        operator,
-		"X-CPA-Plugin-Generation": strconv.FormatUint(h.generation, 10),
-		"X-CPA-Plugin-SHA256":     h.digest,
-	})
+const (
+	generationHeader = "X-CPA-Plugin-Generation"
+	digestHeader     = "X-CPA-Plugin-SHA256"
+	legacyHeader     = "X-Guard-Operator"
+	readSettings     = `{"op":"read"}`
+)
+
+func (h *host) scopeHeaders() map[string]string {
+	return map[string]string{
+		generationHeader: strconv.FormatUint(h.generation, 10),
+		digestHeader:     h.digest,
+	}
+}
+
+func (h *host) adminCall(body string) result {
+	return h.request(api, managementKey, body, h.scopeHeaders())
 }
 
 func (h *host) checkManagement() {
 	t := h.t
-	h.request(plugins, "", "", nil).expect(t, http.StatusUnauthorized, jsonType)
-	h.request(page, "", "", nil).expect(t, http.StatusOK, "text/html", "Session Guard")
-	const read = `{"op":"read"}`
-	h.request(api, managementKey, read, nil).expect(t, http.StatusBadRequest, jsonType, "missing_plugin_generation")
-	h.generation++
-	h.adminCall(h.admin, read).expect(t, http.StatusConflict, jsonType, "plugin_generation_mismatch")
-	h.generation--
-	h.adminCall("", read).expect(t, http.StatusForbidden, jsonType)
-	h.adminCall(h.viewer, read).expect(t, http.StatusForbidden, jsonType)
-	h.adminCall(h.admin, read).expect(t, http.StatusOK, jsonType, `"mode":"warning"`)
+	html := h.request(page, "", "", nil).expect(t, http.StatusOK, "text/html", "Session Guard", `id="management"`)
+	h.checkPrivate([]byte(html), "public page")
+	if strings.Contains(html, `id="operator"`) || strings.Contains(html, legacyHeader) {
+		t.Fatal("legacy credentials on public page")
+	}
+	if h.request(page+"?op=list", managementKey, "", nil).expect(t, http.StatusOK, "text/html") != html {
+		t.Fatal("public page depends on management key or query")
+	}
+
+	h.request(api, managementKey, readSettings, nil).expect(t, http.StatusBadRequest, jsonType, "missing_plugin_generation")
+	stale := h.scopeHeaders()
+	stale[generationHeader] = strconv.FormatUint(h.generation+1, 10)
+	h.request(api, managementKey, readSettings, stale).expect(t, http.StatusConflict, jsonType, "plugin_generation_mismatch")
+	wrongArtifact := h.scopeHeaders()
+	wrongArtifact[digestHeader] = strings.Repeat("0", sha256.Size*2)
+	h.request(api, managementKey, readSettings, wrongArtifact).expect(t, http.StatusConflict, jsonType, "plugin_artifact_mismatch")
+
+	settings := h.adminCall(readSettings).expect(t, http.StatusOK, jsonType, `"mode":"warning"`)
+	for _, auth := range []struct {
+		key     string
+		headers map[string]string
+	}{
+		{},
+		{key: "synthetic-wrong-key"},
+		{key: accessKey},
+		{headers: map[string]string{legacyHeader: strings.Repeat("a", 64)}},
+	} {
+		scoped := h.scopeHeaders()
+		maps.Copy(scoped, auth.headers)
+		h.request(plugins, auth.key, "", auth.headers).expect(t, http.StatusUnauthorized, jsonType)
+		h.request(api, auth.key, readSettings, scoped).expect(t, http.StatusUnauthorized, jsonType)
+		h.request(apiV0, auth.key, readSettings, auth.headers).expect(t, http.StatusUnauthorized, jsonType)
+
+		// A successful read resets CPA's consecutive authentication failures.
+		headers := map[string]string{"X-Management-Key": managementKey}
+		if h.request(apiV0, "", readSettings, headers).expect(t, http.StatusOK, jsonType) != settings {
+			t.Fatal("v0 settings differ from v8")
+		}
+	}
 }
 
 type event struct {
@@ -438,7 +472,7 @@ type event struct {
 func (h *host) events(session string) []event {
 	t := h.t
 	query := fmt.Sprintf(`{"op":"list","filter":{"session":%q}}`, session)
-	body := h.adminCall(h.viewer, query).expect(t, http.StatusOK, jsonType)
+	body := h.adminCall(query).expect(t, http.StatusOK, jsonType)
 	h.checkPrivate([]byte(body), "metadata")
 	if strings.Contains(body, session) {
 		t.Fatal("plaintext in metadata")
@@ -473,10 +507,21 @@ func (h *host) waitFlag(q turn) int64 {
 func (h *host) viewOriginal(q turn, version int64) string {
 	t := h.t
 	view := fmt.Sprintf(`{"op":"view","version_id":%d}`, version)
-	denied := h.adminCall(h.admin, view).expect(t, http.StatusForbidden, jsonType)
-	h.checkPrivate([]byte(denied), "denied view")
-	body := h.adminCall(h.viewer, view).expect(t, http.StatusOK, jsonType)
-	for _, marker := range []string{accessKey, cookie, hidden} {
+	const list = `{"op":"list"}`
+	before := h.adminCall(list).expect(t, http.StatusOK, jsonType)
+	denied := h.request(api, "", view, h.scopeHeaders()).expect(t, http.StatusUnauthorized, jsonType)
+	h.checkPrivate([]byte(denied), "denied v8 view")
+	denied = h.request(apiV0, "", view, nil).expect(t, http.StatusUnauthorized, jsonType)
+	h.checkPrivate([]byte(denied), "denied v0 view")
+
+	body := h.adminCall(view).expect(t, http.StatusOK, jsonType)
+	if h.request(apiV0, managementKey, view, nil).expect(t, http.StatusOK, jsonType) != body {
+		t.Fatal("v0 snapshot differs from v8")
+	}
+	if h.adminCall(list).expect(t, http.StatusOK, jsonType) != before {
+		t.Fatal("view changed the event list")
+	}
+	for _, marker := range []string{accessKey, managementKey, cookie, hidden} {
 		if strings.Contains(body, marker) {
 			t.Fatal("authentication or hidden data in decrypted snapshot")
 		}
@@ -558,10 +603,17 @@ func (h *host) checkWarnings() {
 
 func (h *host) setBlock() {
 	t := h.t
-	settings := h.adminCall(h.admin, `{"op":"read"}`).expect(t, http.StatusOK, jsonType, `"mode":"warning"`)
+	settings := h.adminCall(readSettings).expect(t, http.StatusOK, jsonType, `"mode":"warning"`)
 	change := strings.Replace(settings, `"mode":"warning"`, `"mode":"block"`, 1)
-	preview := h.adminCall(h.admin, `{"op":"preview","preview":`+change+`}`).expect(t, http.StatusOK, jsonType, `"mode":"block"`)
-	h.adminCall(h.admin, `{"op":"save","preview":`+preview+`,"confirm":true}`).expect(t, http.StatusOK, jsonType, `"mode":"block"`)
+	preview := h.adminCall(`{"op":"preview","preview":`+change+`}`).expect(t, http.StatusOK, jsonType, `"mode":"block"`)
+	save := `{"op":"save","preview":` + preview + `,"confirm":true}`
+	h.request(page, "", save, nil).expect(t, http.StatusNotFound, "")
+	h.request(api, "", save, h.scopeHeaders()).expect(t, http.StatusUnauthorized, jsonType)
+	h.request(apiV0, "", save, nil).expect(t, http.StatusUnauthorized, jsonType)
+	if h.adminCall(readSettings).expect(t, http.StatusOK, jsonType) != settings {
+		t.Fatal("rejected save changed settings")
+	}
+	h.adminCall(save).expect(t, http.StatusOK, jsonType, `"mode":"block"`)
 }
 
 func (h *host) checkBlocks() {
@@ -620,12 +672,12 @@ func TestCPA8139(t *testing.T) {
 	h := newHost(t)
 	stop := h.start(true)
 	h.generation = h.inspect(true)
-	h.checkManagement()
 
 	q := turn{responses, primarySession, model, system, false}
 	h.send(q, success, 1).expect(t, http.StatusOK, jsonType, normal)
 	h.send(q, policy, 1).expect(t, http.StatusBadRequest, jsonType, policyCode)
 	version := h.waitFlag(q)
+	h.checkManagement()
 	original := h.viewOriginal(q, version)
 	h.checkWarnings()
 

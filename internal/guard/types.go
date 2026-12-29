@@ -48,11 +48,6 @@ type Settings struct {
 	Revision     int64  `json:"revision"`
 }
 
-type Actor struct {
-	ID          string
-	View, Admin bool
-}
-
 type Filter struct {
 	Session   string    `json:"session"`
 	RequestID string    `json:"request_id"`
@@ -97,8 +92,8 @@ type Preview struct {
 type Backend interface {
 	Hit(t *Turn) (Settings, bool, error)
 	Observe(t *Turn, f Failure) error
-	List(a Actor, q Filter) (Page, error)
-	View(a Actor, id int64, requestID string) (json.RawMessage, error)
-	Configure(a Actor, op string, p Preview, requestID string) (Preview, error)
+	List(q Filter) (Page, error)
+	View(id int64) (json.RawMessage, error)
+	Configure(op string, p Preview, requestID string) (Preview, error)
 	Close() error
 }

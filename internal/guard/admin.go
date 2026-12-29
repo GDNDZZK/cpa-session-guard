@@ -6,44 +6,24 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"path/filepath"
 	"regexp"
-	"strings"
 
 	api "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
-	adminRoute      = "/session-guard/api"
-	pageRoute       = "/page"
-	operatorHeader  = "X-Guard-Operator"
-	maxOperatorFile = 64 << 10
-	maxAdminBody    = 16 << 10
+	adminRoute   = "/session-guard/api"
+	pageRoute    = "/page"
+	maxAdminBody = 16 << 10
 )
 
 //go:embed page.html
 var adminPage []byte
 
-var (
-	operatorID  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
-	operatorHex = regexp.MustCompile(`^[a-f0-9]{64}$`)
-	adminField  = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
-)
-
-type operatorFile struct {
-	Audit     bool `json:"audit"`
-	Original  bool `json:"original"`
-	Operators []struct {
-		ID     string `json:"id"`
-		SHA256 string `json:"sha256"`
-		View   bool   `json:"view"`
-		Admin  bool   `json:"admin"`
-	} `json:"operators"`
-}
+var adminField = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 type adminRequest struct {
 	Op        string  `json:"op"`
@@ -56,8 +36,6 @@ type adminRequest struct {
 type adminPageResult struct {
 	Page
 	Audit bool `json:"audit"`
-	View  bool `json:"view"`
-	Admin bool `json:"admin"`
 }
 
 // encoding/json otherwise accepts case variants of the same field.
@@ -79,7 +57,7 @@ func validAdminFields(value any) bool {
 	return value != nil
 }
 
-func decodeAdmin(raw []byte, dest any) error {
+func decodeAdmin(raw []byte, dest *adminRequest) error {
 	fields, ok := uniqueObject(raw)
 	if !ok || !validAdminFields(fields) {
 		return ErrInvalid
@@ -92,66 +70,12 @@ func decodeAdmin(raw []byte, dest any) error {
 	return nil
 }
 
-func loadActors(root string) (map[[32]byte]Actor, bool, error) {
-	if err := checkPrivateDir(root); err != nil {
-		return nil, false, err
-	}
-	keys := filepath.Join(root, "keys")
-	if err := checkPrivateDir(keys); err != nil {
-		return nil, false, err
-	}
-	raw, err := readPrivateFile(filepath.Join(keys, "operators.json"), maxOperatorFile)
-	if err != nil {
-		return nil, false, err
-	}
-	var file operatorFile
-	if err := decodeAdmin(raw, &file); err != nil || len(file.Operators) == 0 {
-		return nil, false, ErrInvalid
-	}
-
-	actors := make(map[[32]byte]Actor)
-	seen := make(map[string]bool)
-	for _, op := range file.Operators {
-		if !operatorID.MatchString(op.ID) || op.ID == "anonymous" || seen[op.ID] {
-			return nil, false, ErrInvalid
-		}
-		digest, err := hex.DecodeString(op.SHA256)
-		if err != nil || !operatorHex.MatchString(op.SHA256) {
-			return nil, false, ErrInvalid
-		}
-		key := [32]byte(digest)
-		if _, exists := actors[key]; exists {
-			return nil, false, ErrInvalid
-		}
-		seen[op.ID] = true
-		actors[key] = Actor{ID: op.ID, View: op.View, Admin: op.Admin}
-	}
-	return actors, file.Audit && file.Original, nil
-}
-
-func (g *Guard) actor(h http.Header) Actor {
-	var token string
-	for name := range h {
-		if !strings.EqualFold(name, operatorHeader) {
-			continue
-		}
-		values := h[name]
-		if token != "" || len(values) != 1 || !operatorHex.MatchString(values[0]) {
-			return Actor{}
-		}
-		token = values[0]
-	}
-	if token == "" {
-		return Actor{}
-	}
-	return g.actors[sha256.Sum256([]byte(token))]
-}
-
 func Routes() ([]api.ManagementRoute, []api.ResourceRoute) {
 	return []api.ManagementRoute{{Method: http.MethodPost, Path: adminRoute}},
 		[]api.ResourceRoute{{Path: pageRoute, Menu: "Session Guard"}}
 }
 
+// CPA authenticates the management POST, but dispatches the public page here too.
 func (g *Guard) Handle(r api.ManagementRequest) api.ManagementResponse {
 	if r.Method == http.MethodGet && r.Path == "/v0/resource/plugins/cpa-session-guard"+pageRoute {
 		return serveAdminPage()
@@ -169,7 +93,7 @@ func (g *Guard) Handle(r api.ManagementRequest) api.ManagementResponse {
 	if err := decodeAdmin(r.Body, &req); err != nil {
 		return adminError(err)
 	}
-	result, err := g.manage(g.actor(r.Headers), req)
+	result, err := g.manage(req)
 	if err != nil {
 		return adminError(err)
 	}
@@ -189,19 +113,18 @@ func (g *Guard) Handle(r api.ManagementRequest) api.ManagementResponse {
 	return adminResponse(http.StatusOK, body)
 }
 
-func (g *Guard) manage(actor Actor, req adminRequest) (any, error) {
+func (g *Guard) manage(req adminRequest) (any, error) {
 	switch req.Op {
 	case "list":
-		page, err := g.backend.List(actor, req.Filter)
-		return adminPageResult{Page: page, Audit: g.cfg.Audit, View: actor.View, Admin: actor.Admin}, err
+		page, err := g.backend.List(req.Filter)
+		return adminPageResult{Page: page, Audit: g.cfg.Audit}, err
 	case "view":
-		// View also records unknown and unauthorized operators.
-		return g.backend.View(actor, req.VersionID, rand.Text())
+		return g.backend.View(req.VersionID)
 	case "read", "preview", "save":
 		if req.Op == "save" && !req.Confirm {
 			return nil, ErrInvalid
 		}
-		return g.backend.Configure(actor, req.Op, req.Preview, rand.Text())
+		return g.backend.Configure(req.Op, req.Preview, rand.Text())
 	default:
 		return nil, ErrInvalid
 	}

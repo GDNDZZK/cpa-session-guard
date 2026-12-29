@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -363,7 +361,7 @@ func TestGuardLimits(t *testing.T) {
 	g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, Body: []byte(`data: {"partial":`)})
 	p := g.pending[r.RequestID]
 	if len(p.partial)+len(p.Output)+len(p.Request) != 0 {
-		t.Fatal("retained body without audit permission")
+		t.Fatal("retained body with audit disabled")
 	}
 	g.bytes = maxPendingBytes
 	other := r
@@ -392,33 +390,15 @@ func TestGuardNew(t *testing.T) {
 	if err != nil || g.Close() != nil {
 		t.Fatal("inactive guard requires files")
 	}
-	cfg := Config{Active: true, Audit: true, SessionHeader: "Authorization", Root: t.TempDir()}
-	if _, err := New(cfg); !errors.Is(err, ErrInvalid) {
-		t.Fatal("accepted sensitive session header")
+	cfg := storeConfig(t)
+	cfg.Audit = false
+	for _, header := range []string{"Authorization", "proxy-authorization", "Cookie", "X-API-Key", "x-guard-operator", "X-MANAGEMENT-KEY"} {
+		cfg.SessionHeader = header
+		if _, err := New(cfg); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("session header %s: expected rejection, got %v", header, err)
+		}
 	}
 	cfg.SessionHeader = "Session_id"
-	if err := os.Chmod(cfg.Root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"data", "keys"} {
-		if err := os.Mkdir(filepath.Join(cfg.Root, name), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write := func(name, value string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(cfg.Root, name), []byte(value), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("keys/operators.json", `{"operators":[{"id":"viewer","sha256":"`+strings.Repeat("1", 64)+`"}]}`)
-	if _, err := New(cfg); !errors.Is(err, ErrDenied) {
-		t.Fatalf("audit not denied: %v", err)
-	}
-	cfg.Audit = false
-	write("keys/index.key", strings.Repeat("1", 32))
-	write("keys/audit.key", strings.Repeat("2", 32))
-	write("data/initialize", "")
 	g, err = New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -434,6 +414,7 @@ func TestGuardNew(t *testing.T) {
 	if g.Before(r).Terminate {
 		t.Error("blocked different model")
 	}
+	storeCount(t, g.backend.(*Store), "SELECT count(*) FROM audit_snapshots", 0)
 	if err := errors.Join(g.Close(), g.Close()); err != nil || g.bytes != 0 || len(g.pending) != 0 {
 		t.Fatal("shutdown failed", err)
 	}

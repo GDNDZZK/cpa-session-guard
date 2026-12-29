@@ -52,16 +52,15 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:60vh; overflow:au
 <body spellcheck="false">
 <header>
   <h1><span>Session Guard</span> · 会话防护</h1>
-  <div class="row" id="session" hidden><small id="audit"></small><button id="settings" hidden>防护设置</button><button id="logout">退出并清除</button></div>
+  <div class="row" id="session" hidden><small id="audit"></small><button id="settings">防护设置</button><button id="logout">退出并清除</button></div>
 </header>
 <div id="message" role="status"></div>
 <main>
   <section id="login" class="stack">
     <h2>连接管理端</h2>
-    <p>仅在受信任的同源 HTTPS 或本地隧道中使用。凭据仅保留在本页内存中，请在离开前退出。</p>
+    <p>所有 CPA 管理者都能查看历史原文、修改防护设置。密钥仅保留在本页内存中，请使用可信同源 HTTPS 或本地隧道。</p>
     <div id="credentials" class="stack" hidden>
       <label>CPA 管理密钥<input id="management" type="password" autocomplete="off" required></label>
-      <label>独立操作员凭据<input id="operator" type="password" autocomplete="off" required pattern="[a-f0-9]{64}" title="64 位小写十六进制"></label>
       <button id="connect" class="primary">连接并查询</button>
     </div>
     <small>若嵌入页无法连接，请在可信同源的<a href="/v0/resource/plugins/cpa-session-guard/page" target="_blank" rel="noopener noreferrer">独立标签页</a>打开。</small>
@@ -78,7 +77,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:60vh; overflow:au
       <div class="row"><button id="search" class="primary">查询</button><button id="reset">重置</button></div>
     </section>
     <section>
-      <header><h2>审计流水</h2><small>本地时间 · 最新在前 · 翻页沿用上次查询条件 · 查看快照将留痕</small></header>
+      <header><h2>审计流水</h2><small>本地时间 · 最新在前 · 翻页沿用上次查询条件</small></header>
       <div class="table" tabindex="0">
         <table>
           <thead><tr><th>时间 / 事件</th><th>会话 / 请求 ID</th><th>模型 / 错误码</th><th>动作 / 原因</th><th>来源 / 命中</th><th>版本 / 状态</th><th>快照</th></tr></thead>
@@ -148,7 +147,7 @@ function clear() {
   closeDetail();
   closeEditor();
   resetFilters();
-  $('management').value = $('operator').value = '';
+  $('management').value = '';
   $('audit').textContent = $('summary').textContent = '';
   $('events').replaceChildren();
   $('session').hidden = $('workspace').hidden = true;
@@ -189,7 +188,7 @@ async function request(path, options) {
   const hints = {
     400:'请求无效。请检查筛选值、上限和警告文本。',
     401:'管理鉴权失败，请重新连接。',
-    403:'凭据无效或权限不足，请重新连接。',
+    403:'CPA 拒绝管理请求，请检查访问策略后重新连接。',
     404:'插件路由不可用，请重新连接。',
     409:'插件已变更，请重新连接。未自动重试。',
     410:'此快照已清理或不存在，请重新查询。',
@@ -202,14 +201,13 @@ async function request(path, options) {
 
 async function connect() {
   const authorization = 'Bearer ' + $('management').value;
-  const operator = $('operator').value;
-  $('management').value = $('operator').value = '';
+  $('management').value = '';
   const result = await request('/v8/management/plugins', {headers:{Authorization:authorization}});
   const entry = JSON.parse(result).plugins.find(p => p.id === plugin);
   const ready = entry?.effective_enabled && entry.registered && entry.fused === false;
   const generation = entry?.runtime_generation;
   if (!ready || !Number.isSafeInteger(generation) || generation < 1) throw {hint:'插件未就绪，请检查启用、注册和熔断状态。'};
-  headers = {'Content-Type':'application/json', Authorization:authorization, 'X-Guard-Operator':operator, 'X-CPA-Plugin-Generation':String(generation)};
+  headers = {'Content-Type':'application/json', Authorization:authorization, 'X-CPA-Plugin-Generation':String(generation)};
   if (entry.artifact_sha256) headers['X-CPA-Plugin-SHA256'] = entry.artifact_sha256;
   await loadPage();
   $('login').hidden = true;
@@ -233,7 +231,7 @@ function criteria() {
   return query;
 }
 
-function eventRow(event, canView) {
+function eventRow(event) {
   const row = document.createElement('tr');
   function cell(value, note) {
     const td = row.insertCell();
@@ -252,15 +250,13 @@ function eventRow(event, canView) {
   const version = event.version_id;
   const flags = [event.changed && '异于首次', event.incomplete && '不完整'].filter(Boolean);
   cell(version && `V${version}`, flags.join(' · '));
-  const available = event.state === 'available';
-  if (available && canView) {
+  if (event.state === 'available') {
     const button = document.createElement('button');
     button.textContent = '查看';
     button.onclick = () => run(() => openVersion(version));
     row.insertCell().append(button);
   } else {
-    const state = event.source === 'management' && !version ? '—' : states[event.state];
-    cell(available ? '无查看权限' : state);
+    cell(event.source === 'management' && !version ? '—' : states[event.state]);
   }
   return row;
 }
@@ -269,7 +265,7 @@ async function loadPage(cursor) {
   const submit = cursor === undefined;
   const query = submit ? criteria() : filter;
   const page = await call('list', {filter:{...query, cursor:cursor ?? ''}});
-  const rows = (page.events || []).map(event => eventRow(event, page.view));
+  const rows = (page.events || []).map(eventRow);
   filter = query;
   if (submit) cursors = [''];
   else if (cursor === next) cursors.push(cursor);
@@ -278,8 +274,7 @@ async function loadPage(cursor) {
   $('events').replaceChildren(...rows);
   $('events').closest('.table').scrollTop = 0;
   $('empty').hidden = rows.length !== 0;
-  $('settings').hidden = !page.admin;
-  $('audit').textContent = page.audit ? '业务原文采集已开启' : '原文采集已关闭 · 历史权限不变';
+  $('audit').textContent = page.audit ? '业务原文采集已开启' : '原文采集已关闭 · 历史快照仍可查看';
   $('summary').textContent = `第 ${cursors.length} 页 · ${rows.length} 条`;
   $('prev').disabled = cursors.length < 2;
   $('next').disabled = !next;
@@ -325,7 +320,7 @@ const trusted = location.protocol === 'https:' || (location.protocol === 'http:'
 if (trusted && self.origin === location.origin) $('credentials').hidden = false;
 else notify('请使用可信同源 HTTPS 或本地隧道打开独立标签页。', true);
 $('connect').onclick = () => {
-  if ($('management').reportValidity() && $('operator').reportValidity()) run(connect);
+  if ($('management').reportValidity()) run(connect);
 };
 $('credentials').onkeydown = event => { if (event.key === 'Enter') $('connect').click(); };
 $('logout').onclick = clear;

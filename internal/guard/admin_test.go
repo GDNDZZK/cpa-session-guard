@@ -3,12 +3,11 @@ package guard
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -20,34 +19,11 @@ const (
 	publicPath = "/v0/resource/plugins/cpa-session-guard/page"
 )
 
-func adminToken(id string) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
-}
-
 func adminConfig(t *testing.T) Config {
 	t.Helper()
-	root := t.TempDir()
-	if err := os.Chmod(root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"data", "keys"} {
-		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	operators := fmt.Sprintf(`{"audit":true,"original":true,"operators":[
-		{"id":"reader","sha256":"%x","view":true},
-		{"id":"manager","sha256":"%x","admin":true}]}`,
-		sha256.Sum256([]byte(adminToken("reader"))), sha256.Sum256([]byte(adminToken("manager"))))
-	for path, content := range map[string]string{
-		"data/initialize": "", "keys/operators.json": operators,
-		"keys/index.key": strings.Repeat("i", 32), "keys/audit.key": strings.Repeat("a", 32),
-	} {
-		if err := os.WriteFile(filepath.Join(root, path), []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return Config{Root: root, SessionHeader: "X-Session", Active: true, Audit: true}
+	cfg := storeConfig(t)
+	cfg.SessionHeader = "X-Session"
+	return cfg
 }
 
 func openAdmin(t *testing.T, cfg Config) *Guard {
@@ -89,17 +65,16 @@ func checkAdmin(t *testing.T, g *Guard, r api.ManagementRequest, want int) []byt
 	return resp.Body
 }
 
-func postAdmin(t *testing.T, g *Guard, id string, req adminRequest, want int) []byte {
+func postAdmin(t *testing.T, g *Guard, req adminRequest, want int) []byte {
 	t.Helper()
 	body, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return checkAdmin(t, g, api.ManagementRequest{Method: http.MethodPost, Path: adminPath,
-		Headers: http.Header{operatorHeader: {adminToken(id)}}, Body: body}, want)
+	return checkAdmin(t, g, api.ManagementRequest{Method: http.MethodPost, Path: adminPath, Body: body}, want)
 }
 
-func TestAdmin(t *testing.T) {
+func TestAdminRoutes(t *testing.T) {
 	routes, resources := Routes()
 	if len(routes) != 1 || routes[0].Method != http.MethodPost || routes[0].Path != "/session-guard/api" || routes[0].Menu != "" {
 		t.Fatal("unexpected management routes")
@@ -110,45 +85,67 @@ func TestAdmin(t *testing.T) {
 	page := api.ManagementRequest{Method: http.MethodGet, Path: publicPath}
 	off := openAdmin(t, Config{})
 	public := checkAdmin(t, off, page, http.StatusOK)
-	postAdmin(t, off, "reader", adminRequest{Op: "list"}, http.StatusServiceUnavailable)
+	postAdmin(t, off, adminRequest{Op: "list"}, http.StatusServiceUnavailable)
+	if !bytes.Contains(public, []byte(`id="management"`)) || bytes.Contains(bytes.ToLower(public), []byte("operator")) {
+		t.Fatal("unexpected login fields or headers")
+	}
+	_, script, opened := bytes.Cut(public, []byte("<script>"))
+	script, _, closed := bytes.Cut(script, []byte("</script>"))
+	digest := sha256.Sum256(script)
+	csp := off.Handle(page).Headers.Get("Content-Security-Policy")
+	if !opened || !closed || !strings.Contains(csp, "script-src 'sha256-"+base64.StdEncoding.EncodeToString(digest[:])+"'") {
+		t.Fatal("page CSP does not authorize the embedded script")
+	}
+
 	g := openAdmin(t, adminConfig(t))
 	recordAdminTurn(t, g, "one")
-	recordAdminTurn(t, g, "two")
+	page.Query = url.Values{"op": {"view"}}
+	page.Headers = http.Header{"X-Management-Key": {"private-key"}}
 	if !bytes.Equal(public, checkAdmin(t, g, page, http.StatusOK)) || bytes.Contains(public, []byte("private-")) {
 		t.Fatal("public page is not static")
 	}
 	for _, r := range []api.ManagementRequest{
 		{Method: http.MethodGet, Path: adminPath}, {Method: http.MethodPost, Path: publicPath},
 		{Method: http.MethodGet, Path: publicPath + "/"}, {Method: http.MethodPost, Path: adminPath + "/"},
+		{Method: http.MethodPost, Path: "/v8/management/plugin-routes/cpa-session-guard/session-guard/api"},
 	} {
 		checkAdmin(t, g, r, http.StatusForbidden)
 	}
 
 	r := api.ManagementRequest{Method: http.MethodPost, Path: adminPath, Body: []byte(`{"op":"list"}`)}
-	for _, h := range []http.Header{
-		{"X-Guard-Actor": {"reader"}, "X-Forwarded-For": {"127.0.0.1"}},
-		{operatorHeader: {adminToken("reader"), adminToken("reader")}},
-		{operatorHeader: {adminToken("reader")}, "x-guard-operator": {adminToken("manager")}},
+	r.Query = url.Values{"op": {"list"}}
+	checkAdmin(t, g, r, http.StatusBadRequest)
+	r.Query = nil
+	for _, body := range []string{
+		`{"op":"list","op":"view"}`, `{"op":"list","actor":"reader"}`, `{"Op":"list"}`,
+		`{"op":"list","filter":{"Limit":1}}`, `{"op":"list","filter":null}`, `{"op":"list"} {}`,
+		`{"op":"unknown"}`, strings.Repeat(" ", maxAdminBody) + `{"op":"list"}`,
 	} {
-		r.Headers = h
-		checkAdmin(t, g, r, http.StatusForbidden)
-	}
-	r.Headers = http.Header{operatorHeader: {adminToken("reader")}}
-	for _, body := range []string{`{"op":"list","op":"view"}`, `{"op":"list","Actor":"reader"}`, `{"op":"list"} {}`, `{"op":"unknown"}`, strings.Repeat(" ", maxAdminBody) + `{"op":"list"}`} {
 		r.Body = []byte(body)
 		checkAdmin(t, g, r, http.StatusBadRequest)
 	}
+}
+
+func TestAdmin(t *testing.T) {
+	g := openAdmin(t, adminConfig(t))
+	recordAdminTurn(t, g, "one")
+	recordAdminTurn(t, g, "two")
 
 	q := Filter{Session: "private-session", Model: "sample", Code: "content_policy_violation", Action: "preserve_error", Limit: 1}
 	var versionID int64
 	for _, expected := range []string{"two", "one"} {
-		body := postAdmin(t, g, "reader", adminRequest{Op: "list", Filter: q}, http.StatusOK)
-		var result adminPageResult
-		if err := json.Unmarshal(body, &result); err != nil {
+		body := postAdmin(t, g, adminRequest{Op: "list", Filter: q}, http.StatusOK)
+		var result struct {
+			Page
+			Audit bool `json:"audit"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&result); err != nil {
 			t.Fatal(err)
 		}
-		if len(result.Events) != 1 || result.Events[0].RequestID != expected || !result.View || result.Admin || !result.Audit {
-			t.Fatal("wrong metadata or permissions")
+		if len(result.Events) != 1 || result.Events[0].RequestID != expected || !result.Audit {
+			t.Fatal("wrong metadata or audit state")
 		}
 		if result.Events[0].SessionMask == "" || bytes.Contains(body, []byte("private-")) || (result.Next != "") != (expected == "two") {
 			t.Fatal("metadata leak or bad cursor")
@@ -157,10 +154,7 @@ func TestAdmin(t *testing.T) {
 	}
 
 	view := adminRequest{Op: "view", VersionID: versionID}
-	postAdmin(t, g, "manager", view, http.StatusForbidden)
-	postAdmin(t, g, "unknown", view, http.StatusForbidden)
-	postAdmin(t, g, "reader", adminRequest{Op: "read"}, http.StatusForbidden)
-	body := postAdmin(t, g, "reader", view, http.StatusOK)
+	body := postAdmin(t, g, view, http.StatusOK)
 	var detail struct {
 		CaptureMode       string `json:"capture_mode"`
 		BusinessSessionID string `json:"business_session_id"`
@@ -174,17 +168,23 @@ func TestAdmin(t *testing.T) {
 	if detail.CaptureMode != "original" || detail.BusinessSessionID != "private-session" || detail.Request.Input != "private-body-one" {
 		t.Fatal("wrong original snapshot")
 	}
-	db := g.backend.(*Store).db
-	var count int
-	err := db.QueryRow(`SELECT count(DISTINCT request_id) FROM audit_events WHERE action='view_snapshot'
-		AND ((actor IN ('manager','anonymous') AND result='denied') OR (actor='reader' AND result='success'))`).Scan(&count)
-	if err != nil || count != 3 {
-		t.Fatalf("view audit count %d: %v", count, err)
+	s := g.backend.(*Store)
+	postAdmin(t, g, adminRequest{Op: "view"}, http.StatusBadRequest)
+	postAdmin(t, g, adminRequest{Op: "view", VersionID: 99}, http.StatusGone)
+	storeCount(t, s, "SELECT count(*) FROM audit_events", 2)
+
+	storeExec(t, s, `CREATE TEMP TRIGGER deny_log BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'private-log'); END`)
+	r := api.ManagementRequest{Method: http.MethodPost, Path: adminPath,
+		Headers: http.Header{"X-Guard-Operator": {"private-old"}, "X-Guard-Actor": {"private-actor"}},
+		Body:    []byte(fmt.Sprintf(`{"op":"view","version_id":%d}`, versionID))}
+	if !bytes.Equal(body, checkAdmin(t, g, r, http.StatusOK)) {
+		t.Fatal("repeated view changed with legacy headers or unavailable log")
 	}
-	if _, err := db.Exec(`CREATE TRIGGER deny_log BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'private-log'); END`); err != nil {
-		t.Fatal(err)
-	}
-	postAdmin(t, g, "reader", view, http.StatusServiceUnavailable)
+	postAdmin(t, g, adminRequest{Op: "read"}, http.StatusServiceUnavailable)
+	storeExec(t, s, "DROP TRIGGER deny_log")
+	storeExec(t, s, "UPDATE audit_snapshots SET ciphertext=zeroblob(length(ciphertext))")
+	postAdmin(t, g, view, http.StatusServiceUnavailable)
+	storeCount(t, s, "SELECT count(*) FROM audit_events", 2)
 }
 
 func TestSettings(t *testing.T) {
@@ -195,7 +195,7 @@ func TestSettings(t *testing.T) {
 	configure := func(op string, p Preview) Preview {
 		t.Helper()
 		req := adminRequest{Op: op, Preview: p, Confirm: op == "save"}
-		body := postAdmin(t, g, "manager", req, http.StatusOK)
+		body := postAdmin(t, g, req, http.StatusOK)
 		var result Preview
 		if err := json.Unmarshal(body, &result); err != nil {
 			t.Fatal(err)
@@ -211,13 +211,29 @@ func TestSettings(t *testing.T) {
 	if p.Count != 2 || p.Deletes != 1 {
 		t.Fatal("wrong deletion preview")
 	}
-	postAdmin(t, g, "manager", adminRequest{Op: "save", Preview: p}, http.StatusBadRequest)
+	postAdmin(t, g, adminRequest{Op: "save", Preview: p}, http.StatusBadRequest)
 	if configure("read", Preview{}) != initial {
 		t.Fatal("unconfirmed preview changed settings")
 	}
+
+	s := g.backend.(*Store)
+	storeCount(t, s, `SELECT count(DISTINCT request_id) FROM audit_events
+		WHERE event_type='management' AND request_id<>'' AND actor='' AND target_version_id IS NULL AND result='success'`, 3)
+	other := change
+	other.Settings.Warning = "another preview"
+	configure("preview", other)
+	confirm := adminRequest{Op: "save", Preview: p, Confirm: true}
+	postAdmin(t, g, confirm, http.StatusConflict)
+
+	// A newer legacy preview with the matching digest must not authorize this save.
+	storeExec(t, s, `INSERT INTO audit_events(at,request_id,event_type,action,reason,source,actor,preview_hash)
+		SELECT at,'legacy',event_type,action,reason,source,'legacy',preview_hash FROM audit_events
+		WHERE action='preview' ORDER BY id LIMIT 1`)
+	postAdmin(t, g, confirm, http.StatusConflict)
+
 	p = configure("preview", change)
 	recordAdminTurn(t, g, "third")
-	postAdmin(t, g, "manager", adminRequest{Op: "save", Preview: p, Confirm: true}, http.StatusConflict)
+	postAdmin(t, g, adminRequest{Op: "save", Preview: p, Confirm: true}, http.StatusConflict)
 	p = configure("preview", change)
 	if p.Deletes != 2 {
 		t.Fatal("preview did not refresh")
@@ -230,51 +246,13 @@ func TestSettings(t *testing.T) {
 	if err := g.Close(); err != nil {
 		t.Fatal(err)
 	}
+	cfg.Audit = false
 	g = openAdmin(t, cfg)
 	reloaded := configure("read", Preview{})
 	if reloaded.Settings != saved.Settings || reloaded.Count != 1 {
 		t.Fatal("unexpected settings or capacity after restart")
 	}
-	postAdmin(t, g, "reader", adminRequest{Op: "view", VersionID: 1}, http.StatusGone)
-}
-
-func TestLoadActors(t *testing.T) {
-	cfg := adminConfig(t)
-	path := filepath.Join(cfg.Root, "keys", "operators.json")
-	op := fmt.Sprintf(`{"id":"alice","sha256":"%s"}`, adminToken("digest"))
-	write := func(content string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, bad := range []string{
-		`{"operators":[]}`, `{"audit":false,"audit":true,"operators":[` + op + `]}`,
-		`{"Audit":true,"operators":[` + op + `]}`, `{"operators":[` + op + `,` + op + `]}`,
-		`{"original":"true","operators":[` + op + `]}`, `{"original":false,"original":true,"operators":[` + op + `]}`,
-		`{"operators":[{"id":"alice","sha256":"short"}]}`,
-	} {
-		write(bad)
-		if _, _, err := loadActors(cfg.Root); err == nil {
-			t.Fatal("accepted invalid operators file")
-		}
-	}
-	for _, permissions := range []string{"", `"original":true,`, `"audit":true,"original":false,`, `"audit":true,`} {
-		write(`{` + permissions + `"operators":[` + op + `]}`)
-		if _, err := New(cfg); !errors.Is(err, ErrDenied) {
-			t.Fatalf("audit without both permissions (%s): %v", permissions, err)
-		}
-	}
-
-	cfg.Audit = false
-	g := openAdmin(t, cfg)
-	recordAdminTurn(t, g, "disabled")
-	storeCount(t, g.backend.(*Store), "SELECT count(*) FROM audit_snapshots", 0)
-
-	if err := os.Chmod(path, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := loadActors(cfg.Root); err == nil {
-		t.Fatal("accepted public operators file")
-	}
+	postAdmin(t, g, adminRequest{Op: "view", VersionID: 1}, http.StatusGone)
+	postAdmin(t, g, adminRequest{Op: "view", VersionID: 3}, http.StatusOK)
+	storeCount(t, g.backend.(*Store), "SELECT count(*) FROM audit_events WHERE actor='legacy'", 1)
 }

@@ -69,8 +69,6 @@ func storeTurn(id, version int) *Turn {
 }
 
 var storeFailure = Failure{Code: "bio_policy", Source: "lifecycle", Detail: json.RawMessage(`{"detail":"private-detail"}`)}
-var storeViewer = Actor{ID: "viewer", View: true}
-var storeAdmin = Actor{ID: "admin", Admin: true}
 
 func checkStorePrivacy(t *testing.T, cfg Config) {
 	t.Helper()
@@ -118,7 +116,7 @@ func TestRecord(t *testing.T) {
 	storeCount(t, s, "SELECT count(*) FROM context_versions", 2)
 	storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 2)
 	storeCount(t, s, "SELECT count(*) FROM flagged_sessions WHERE observation_count=1 AND hit_count=2", 1)
-	page, err := s.List(storeViewer, Filter{Session: a.Key.Session})
+	page, err := s.List(Filter{Session: a.Key.Session})
 	storeOK(t, err)
 	if len(page.Events) != 3 {
 		t.Fatalf("A/B/A: %d events", len(page.Events))
@@ -138,7 +136,7 @@ func TestRecord(t *testing.T) {
 	}
 	for i, want := range []*Turn{a, b} {
 		wantLocal := want == b
-		plain, err := s.View(storeViewer, page.Events[i].VersionID, rand.Text())
+		plain, err := s.View(page.Events[i].VersionID)
 		storeOK(t, err)
 		var snap snapshot
 		storeOK(t, json.Unmarshal(plain, &snap))
@@ -159,9 +157,10 @@ func TestRecord(t *testing.T) {
 	storeOK(t, s.Close())
 	cfg.Audit = false
 	s = openTestStore(t, cfg)
-	if _, err := s.View(storeViewer, page.Events[0].VersionID, "history"); err != nil {
-		t.Fatalf("authorized history after audit stopped: %v", err)
+	if _, err := s.View(page.Events[0].VersionID); err != nil {
+		t.Fatalf("history after audit stopped: %v", err)
 	}
+	storeCount(t, s, "SELECT count(*) FROM audit_events", 3)
 	if _, hit, err := s.Hit(storeTurn(4, 3)); err != nil || !hit {
 		t.Fatalf("hit after audit stopped: %v %v", hit, err)
 	}
@@ -182,24 +181,35 @@ func TestRecord(t *testing.T) {
 		storeOK(t, err)
 		_, err = s.db.Exec("UPDATE context_versions SET context_hash=?", s.digest("context", a.Request))
 		storeOK(t, err)
+		storeExec(t, s, `INSERT INTO audit_events(at,flag_id,version_id,target_version_id,request_id,
+			event_type,action,reason,source,actor) VALUES (1,1,1,1,'legacy-view',
+			'management','view_snapshot','success','management','viewer')`)
 		storeOK(t, s.Close())
 
 		s = openTestStore(t, cfg)
 		storeOK(t, s.Observe(storeTurn(2, 1), storeFailure))
 		storeCount(t, s, "SELECT count(*) FROM flagged_sessions", 1)
 		storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 2)
-		old, err := s.View(storeViewer, 1, "legacy")
+		old, err := s.View(1)
 		storeOK(t, err)
 		if !bytes.Equal(old, legacy) {
 			t.Fatal("legacy snapshot was rewritten")
 		}
-		plain, err := s.View(storeViewer, 2, "original")
+		var nonce, ciphertext []byte
+		storeOK(t, s.db.QueryRow(`SELECT nonce,ciphertext FROM audit_snapshots WHERE version_id=1`).Scan(&nonce, &ciphertext))
+		if !bytes.Equal(nonce, sealed[:nonceBytes]) || !bytes.Equal(ciphertext, sealed[nonceBytes:]) {
+			t.Fatal("legacy ciphertext was rewritten")
+		}
+		plain, err := s.View(2)
 		storeOK(t, err)
 		var current snapshot
 		storeOK(t, json.Unmarshal(plain, &current))
 		if current.CaptureMode != "original" || current.RequestID != "request-2" {
 			t.Fatal("new request reused legacy snapshot")
 		}
+		storeCount(t, s, "SELECT count(*) FROM audit_events", 3)
+		storeCount(t, s, `SELECT count(*) FROM audit_events WHERE request_id='legacy-view' AND actor='viewer'
+			AND action='view_snapshot' AND result='success' AND flag_id=1 AND version_id=1 AND target_version_id=1`, 1)
 		checkStorePrivacy(t, cfg)
 	})
 
@@ -251,38 +261,61 @@ func TestFIFO(t *testing.T) {
 	storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 1000)
 	storeCount(t, s, "SELECT min(id) FROM audit_snapshots", 2)
 	storeCount(t, s, "SELECT count(*) FROM context_versions", 1001)
-	storeOK(t, s.Close())
-	s = openTestStore(t, cfg)
-	p, err := s.Configure(storeAdmin, "read", Preview{}, "read")
+	p, err := s.Configure("read", Preview{}, "read")
 	storeOK(t, err)
 	p.Settings.MaxSnapshots = 10
 	p.Settings.Mode = modeBlock
-	p, err = s.Configure(storeAdmin, "preview", p, "preview")
+
+	// Seed a matching preview under a legacy operator before reopening.
+	p.Deletes = p.Count - p.Settings.MaxSnapshots
+	data, err := json.Marshal(p)
+	storeOK(t, err)
+	legacyHash := s.digest("preview", data)
+	_, err = s.db.Exec(`INSERT INTO audit_events(at,request_id,event_type,action,reason,source,actor,preview_hash)
+		VALUES (1,'legacy-preview','management','preview','success','management','admin',?)`, legacyHash)
+	storeOK(t, err)
+	storeOK(t, s.Close())
+	s = openTestStore(t, cfg)
+	if _, err := s.Configure("save", p, "legacy-save"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("accepted legacy preview: %v", err)
+	}
+	storeCount(t, s, "SELECT revision FROM guard_settings", 1)
+	storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 1000)
+
+	p, err = s.Configure("preview", p, "preview")
 	storeOK(t, err)
 	if p.Deletes != 990 || p.Watermark != 1001 {
 		t.Fatal("wrong preview counts")
 	}
 	tampered := p
 	tampered.Settings.Warning = "different warning"
-	if _, err := s.Configure(storeAdmin, "save", tampered, "tampered"); !errors.Is(err, ErrConflict) {
+	if _, err := s.Configure("save", tampered, "tampered"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("accepted changed preview: %v", err)
 	}
 	storeExec(t, s, `CREATE TEMP TRIGGER no_prune BEFORE DELETE ON audit_snapshots BEGIN SELECT RAISE(ABORT,'fail'); END`)
-	if _, err := s.Configure(storeAdmin, "save", p, "fail"); err == nil {
+	if _, err := s.Configure("save", p, "fail"); err == nil {
 		t.Fatal("prune should fail")
 	}
 	storeCount(t, s, "SELECT revision FROM guard_settings", 1)
 	storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 1000)
 	storeCount(t, s, "SELECT count(*) FROM audit_events WHERE action='delete_snapshot'", 1)
 	storeExec(t, s, "DROP TRIGGER no_prune")
-	_, err = s.Configure(storeAdmin, "save", p, "save")
+	_, err = s.Configure("save", p, "save")
 	storeOK(t, err)
 	storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 10)
 	storeCount(t, s, "SELECT min(id) FROM audit_snapshots", 992)
 	storeCount(t, s, "SELECT count(*) FROM audit_events WHERE action='delete_snapshot' AND reason='capacity'", 991)
-	if _, err := s.View(storeViewer, 1, "gone"); !errors.Is(err, ErrGone) {
+	storeCount(t, s, `SELECT count(*) FROM audit_events WHERE request_id='legacy-preview' AND actor='admin'
+		AND preview_hash=(SELECT preview_hash FROM audit_events WHERE request_id='preview' AND actor='')`, 1)
+	storeCount(t, s, `SELECT count(*) FROM audit_events WHERE request_id='legacy-save' AND result='conflict'
+		AND actor='' AND target_version_id IS NULL AND flag_id IS NULL AND version_id IS NULL`, 1)
+
+	var beforeView int
+	storeOK(t, s.db.QueryRow("SELECT count(*) FROM audit_events").Scan(&beforeView))
+	if plain, err := s.View(1); plain != nil || !errors.Is(err, ErrGone) {
 		t.Fatalf("pruned version: %v", err)
 	}
+	storeCount(t, s, "SELECT count(*) FROM audit_events", beforeView)
 	settings, hit, err := s.Hit(storeTurn(1002, 1))
 	storeOK(t, err)
 	if !hit || settings.Mode != modeBlock || settings.Revision != 2 {
@@ -343,14 +376,30 @@ func TestStoreFailure(t *testing.T) {
 			t.Fatalf("append-only violation: %s", stmt)
 		}
 	}
-	// Force a deferred foreign-key violation at COMMIT, after a successful decrypt.
+	storeExec(t, s, "PRAGMA query_only=ON")
+	for range 2 {
+		plain, err := s.View(1)
+		storeOK(t, err)
+		if !bytes.Contains(plain, storeTurn(1, 1).Request) {
+			t.Fatal("missing snapshot in read-only view")
+		}
+	}
+	if plain, err := s.View(0); plain != nil || !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted invalid version")
+	}
+	storeExec(t, s, "PRAGMA query_only=OFF")
+	storeCount(t, s, "SELECT count(*) FROM audit_events", 1)
+
+	// Force a deferred foreign-key violation at COMMIT.
 	storeExec(t, s, `CREATE TEMP TRIGGER fail_commit AFTER INSERT ON audit_events BEGIN
 		INSERT INTO context_versions(flag_id,context_hash,first_request_id,created_at,incomplete)
 		VALUES(-1,zeroblob(32),'fail',0,0); END`)
 	storeExec(t, s, "PRAGMA defer_foreign_keys=ON")
-	if plain, err := s.View(storeViewer, 1, "commit"); plain != nil || err == nil {
-		t.Fatal("returned plaintext without committed log")
+	change := Preview{Settings: Settings{Mode: modeBlock, Warning: defaultWarning, MaxSnapshots: defaultLimit, Revision: 1}}
+	if saved, err := s.Configure("save", change, "commit"); saved != (Preview{}) || err == nil {
+		t.Fatal("returned uncommitted settings")
 	}
+	storeCount(t, s, "SELECT revision FROM guard_settings", 1)
 	storeExec(t, s, "PRAGMA defer_foreign_keys=ON")
 	if settings, hit, err := s.Hit(storeTurn(2, 2)); err == nil || hit || settings != (Settings{}) {
 		t.Fatal("returned uncommitted hit")
@@ -359,20 +408,16 @@ func TestStoreFailure(t *testing.T) {
 	storeCount(t, s, "SELECT count(*) FROM audit_events", 1)
 	storeCount(t, s, "SELECT hit_count FROM flagged_sessions", 0)
 	storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 1)
-	if plain, err := s.View(Actor{}, 1, "unknown"); plain != nil || !errors.Is(err, ErrDenied) {
-		t.Fatal("anonymous view")
-	}
-	storeCount(t, s, "SELECT count(*) FROM audit_events WHERE actor='anonymous' AND result='denied'", 1)
 	storeExec(t, s, "UPDATE context_versions SET first_request_id='other'")
-	if plain, err := s.View(storeViewer, 1, "aad"); plain != nil || !errors.Is(err, ErrUnavailable) {
+	if plain, err := s.View(1); plain != nil || !errors.Is(err, ErrUnavailable) {
 		t.Fatal("accepted forged request ID")
 	}
 	storeExec(t, s, "UPDATE context_versions SET first_request_id='request-1'")
 	storeExec(t, s, "UPDATE audit_snapshots SET ciphertext=zeroblob(length(ciphertext))")
-	if plain, err := s.View(storeViewer, 1, "tamper"); plain != nil || !errors.Is(err, ErrUnavailable) {
+	if plain, err := s.View(1); plain != nil || !errors.Is(err, ErrUnavailable) {
 		t.Fatal("accepted tampered ciphertext")
 	}
-	storeCount(t, s, "SELECT count(*) FROM audit_events WHERE result='decrypt_error'", 2)
+	storeCount(t, s, "SELECT count(*) FROM audit_events", 1)
 	if err := s.write(func(tx *sql.Tx) error {
 		if err := tx.Rollback(); err != nil {
 			return err
@@ -383,10 +428,10 @@ func TestStoreFailure(t *testing.T) {
 	}
 
 	storeExec(t, s, "UPDATE guard_settings SET warning=' '")
-	if _, err := s.Configure(storeAdmin, "read", Preview{}, "bad-settings"); !errors.Is(err, ErrUnavailable) {
+	if _, err := s.Configure("read", Preview{}, "bad-settings"); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("invalid settings accepted")
 	}
-	storeCount(t, s, `SELECT count(*) FROM audit_events WHERE result='decrypt_error' AND action='read'`, 0)
+	storeCount(t, s, `SELECT count(*) FROM audit_events WHERE result='unavailable' AND action='read'`, 1)
 
 	for _, issue := range []string{"missing", "reinitialize", "schema", "index.key", "audit.key", "mode", "symlink", "hardlink", "directory", "wal"} {
 		t.Run(issue, func(t *testing.T) {
