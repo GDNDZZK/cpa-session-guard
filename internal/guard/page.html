@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="zh-CN" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Session Guard · 会话防护</title>
+<style>
+:root { color-scheme: light dark; --bg:#f3f6f8; --panel:#fff; --ink:#172b3b; --muted:#516475; --line:#d5dfe5; --accent:#006b61; --danger:#ad3614 }
+@media(prefers-color-scheme:dark){ :root { --bg:#10171e; --panel:#19242d; --ink:#e8f1fa; --muted:#a4b9ca; --line:#394c59; --accent:#62deca; --danger:#ffab92 } }
+* { box-sizing:border-box }
+body { margin:0 auto; padding:clamp(12px,3vw,38px); max-width:1520px; color:var(--ink); background:var(--bg); font:15px/1.6 system-ui,sans-serif }
+[hidden] { display:none !important }
+header, footer, .row { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+header, footer { justify-content:space-between }
+header { margin-bottom:20px }
+h1, h2, p { margin:0 }
+h1 { font-size:21px; letter-spacing:.02em }
+h1 span, a { color:var(--accent) }
+h2 { font-size:18px }
+p, small, th { color:var(--muted) }
+section, dialog { padding:clamp(14px,2vw,26px); border-radius:14px; background:var(--panel); color:inherit; border:1px solid var(--line) }
+section + section, footer { margin-top:18px }
+#login { max-width:480px; margin:6vh auto 0 }
+.stack, .fields { display:grid; gap:16px }
+.fields { grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr)); align-items:end }
+label { display:grid; gap:5px; min-width:0; font-size:14px; font-weight:550 }
+input, select, textarea, button { font:inherit; border-radius:7px; background:var(--panel); color:var(--ink); border:1px solid var(--line); padding:8px 12px; min-width:0 }
+input, select, textarea { width:100%; font-weight:400 }
+textarea { resize:vertical }
+button { cursor:pointer; white-space:nowrap; font-weight:600 }
+.primary { background:var(--accent); color:var(--panel); border-color:var(--accent) }
+button:hover { border-color:var(--accent); filter:brightness(.94) }
+button:disabled { opacity:.5; cursor:default }
+:focus-visible { outline:3px solid var(--accent); outline-offset:2px }
+#message:not(:empty) { margin-bottom:14px; color:var(--accent) }
+#message.error, #impact { color:var(--danger) }
+.table { overflow:auto; margin-top:14px; max-height:60vh }
+table { border-collapse:collapse; width:100%; font-size:14px }
+th, td { padding:10px; text-align:left; border-bottom:1px solid var(--line); vertical-align:top; min-width:7em; max-width:20em; overflow-wrap:anywhere }
+th { position:sticky; top:0; background:var(--panel); white-space:nowrap }
+td:first-child { min-width:11em; font-variant-numeric:tabular-nums }
+td:nth-child(2) { min-width:14em }
+td:nth-child(3) { min-width:10em }
+td button { padding:4px 10px }
+#empty { padding:30px; text-align:center }
+dialog { width:min(94vw,540px); max-height:90vh }
+dialog::backdrop { background:#07141d99 }
+#detail { width:min(94vw,1040px) }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:60vh; overflow:auto; background:var(--bg); padding:16px; font-size:14px }
+</style>
+</head>
+<body spellcheck="false">
+<header>
+  <h1><span>Session Guard</span> · 会话防护</h1>
+  <div class="row" id="session" hidden><small id="audit"></small><button id="settings" hidden>防护设置</button><button id="logout">退出并清除</button></div>
+</header>
+<div id="message" role="status"></div>
+<main>
+  <section id="login" class="stack">
+    <h2>连接管理端</h2>
+    <p>仅在受信任的同源 HTTPS 或本地隧道中使用。凭据仅保留在本页内存中，请在离开前退出。</p>
+    <div id="credentials" class="stack" hidden>
+      <label>CPA 管理密钥<input id="management" type="password" autocomplete="off" required></label>
+      <label>独立操作员凭据<input id="operator" type="password" autocomplete="off" required pattern="[a-f0-9]{64}" title="64 位小写十六进制"></label>
+      <button id="connect" class="primary">连接并查询</button>
+    </div>
+    <small>若嵌入页无法连接，请在可信同源的<a href="/v0/resource/plugins/cpa-session-guard/page" target="_blank" rel="noopener noreferrer">独立标签页</a>打开。</small>
+  </section>
+  <div id="workspace" hidden>
+    <section id="filters" class="fields">
+      <label>会话 ID（精确）<input id="sessionID" type="password" autocomplete="off"></label>
+      <label>请求 ID<input id="requestID" autocomplete="off"></label>
+      <label>模型<input id="model" autocomplete="off"></label>
+      <label>策略错误码<input id="code" autocomplete="off"></label>
+      <label>动作<select id="action"><option value="">全部动作</option></select></label>
+      <label>开始时间（本地）<input id="from" type="datetime-local" step="1"></label>
+      <label>结束时间（本地，含整秒）<input id="to" type="datetime-local" step="1"></label>
+      <div class="row"><button id="search" class="primary">查询</button><button id="reset">重置</button></div>
+    </section>
+    <section>
+      <header><h2>审计流水</h2><small>本地时间 · 最新在前 · 翻页沿用上次查询条件 · 查看快照将留痕</small></header>
+      <div class="table" tabindex="0">
+        <table>
+          <thead><tr><th>时间 / 事件</th><th>会话 / 请求 ID</th><th>模型 / 错误码</th><th>动作 / 原因</th><th>来源 / 命中</th><th>版本 / 状态</th><th>快照</th></tr></thead>
+          <tbody id="events"></tbody>
+        </table>
+        <p id="empty" hidden>没有匹配的记录</p>
+      </div>
+      <footer><small id="summary"></small><div class="row"><button id="prev">上一页</button><button id="next">下一页</button></div></footer>
+    </section>
+  </div>
+</main>
+<dialog id="detail" aria-labelledby="version">
+  <header><h2 id="version"></h2><button id="closeDetail">关闭并清除</button></header>
+  <p>仅展示此版本首次采集的脱敏快照，不代表完整历史。请核对缺失与截断标记。</p>
+  <pre id="snapshot" tabindex="0"></pre>
+</dialog>
+<dialog id="editor" aria-labelledby="settingsTitle">
+  <header><h2 id="settingsTitle">防护设置</h2><small id="revision"></small></header>
+  <div class="stack">
+    <label>命中响应<select id="mode"><option value="warning">警告 · 本地助手消息（200）</option><option value="block">阻止 · 本地错误（400）</option></select></label>
+    <label>警告文本（1–1024 个字符）<textarea id="warning" rows="4" required autocomplete="off"></textarea></label>
+    <label>全库快照上限<input id="maximum" type="number" min="1" step="1" required></label>
+    <p>超额时优先清理最早创建的快照，不删除标记、版本索引或审计流水。</p>
+    <strong id="impact" hidden></strong>
+    <footer><button id="cancel">取消</button><button id="preview" class="primary">预览变更</button><button id="save" class="primary" hidden>确认保存</button></footer>
+  </div>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const plugin = 'cpa-session-guard';
+const actions = {preserve_error:'保留原错误', block:'本地阻止', warning:'本地警告', view_snapshot:'查看快照', delete_snapshot:'清理快照', read:'读取设置', preview:'预览设置', save:'保存设置'};
+const reasons = {flag:'首次标记', repeat:'再次拒绝', session_flagged:'命中标记', capacity:'超出上限', success:'成功', denied:'无权操作', gone:'已清理', invalid:'参数错误', conflict:'预览过期', decrypt_error:'解密失败'};
+const sources = {local:'本地', lifecycle:'完成回调', sse:'流事件', management:'管理端'};
+const states = {pruned:'已清理', not_collected:'未采集'};
+for (const [key, text] of Object.entries(actions)) $('action').add(new Option(text, key));
+
+let headers, pending, filter, next, preview;
+let cursors = [];
+
+function notify(text, error = false) {
+  $('message').textContent = text;
+  $('message').classList.toggle('error', error);
+}
+
+function closeDetail() {
+  $('snapshot').textContent = '';
+  $('version').textContent = '';
+  $('detail').close();
+}
+
+function closeEditor() {
+  preview = null;
+  $('warning').value = $('maximum').value = $('impact').textContent = $('revision').textContent = '';
+  $('mode').selectedIndex = 0;
+  $('editor').close();
+}
+
+function resetFilters() {
+  for (const input of $('filters').querySelectorAll('input, select')) input.value = '';
+}
+
+function clear() {
+  pending?.abort();
+  pending = headers = filter = next = null;
+  cursors = [];
+  closeDetail();
+  closeEditor();
+  resetFilters();
+  $('management').value = $('operator').value = '';
+  $('audit').textContent = $('summary').textContent = '';
+  $('events').replaceChildren();
+  $('session').hidden = $('workspace').hidden = true;
+  $('login').hidden = false;
+  document.querySelector('main').inert = false;
+  notify('');
+}
+
+async function run(task) {
+  if (pending) return;
+  const operation = new AbortController();
+  pending = operation;
+  document.querySelector('main').inert = $('editor').inert = $('settings').disabled = true;
+  notify('处理中…');
+  try {
+    const message = await task();
+    if (!operation.signal.aborted) notify(message || '');
+  } catch (error) {
+    if (operation.signal.aborted) return;
+    closeDetail();
+    closeEditor();
+    if ($('workspace').hidden || error.reconnect) clear();
+    notify(error.hint || '请求未完成。请检查连接；若刚才提交了设置，请先重新读取，勿直接重试。', true);
+  } finally {
+    if (!pending || pending === operation) {
+      pending = null;
+      document.querySelector('main').inert = $('editor').inert = $('settings').disabled = false;
+    }
+  }
+}
+
+async function request(path, options) {
+  const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(30000)]);
+  const response = await fetch(path, {...options, signal, mode:'same-origin', credentials:'omit', redirect:'error', cache:'no-store'});
+  const text = await response.text();
+  signal.throwIfAborted();
+  if (response.ok) return text;
+  const hints = {
+    400:'请求无效。请检查筛选值、上限和警告文本。',
+    401:'管理鉴权失败，请重新连接。',
+    403:'凭据无效或权限不足，请重新连接。',
+    404:'插件路由不可用，请重新连接。',
+    409:'插件已变更，请重新连接。未自动重试。',
+    410:'此快照已清理或不存在，请重新查询。',
+    503:'防护未启用或暂不可用。'
+  };
+  const status = response.status;
+  if (status === 409 && JSON.parse(text).error === 'conflict') throw {hint:'设置或快照已变化，请重新读取并预览。'};
+  throw {hint:hints[status], reconnect:[401,403,404,409].includes(status)};
+}
+
+async function connect() {
+  const authorization = 'Bearer ' + $('management').value;
+  const operator = $('operator').value;
+  $('management').value = $('operator').value = '';
+  const result = await request('/v8/management/plugins', {headers:{Authorization:authorization}});
+  const entry = JSON.parse(result).plugins.find(p => p.id === plugin);
+  const ready = entry?.effective_enabled && entry.registered && entry.fused === false;
+  const generation = entry?.runtime_generation;
+  if (!ready || !Number.isSafeInteger(generation) || generation < 1) throw {hint:'插件未就绪，请检查启用、注册和熔断状态。'};
+  headers = {'Content-Type':'application/json', Authorization:authorization, 'X-Guard-Operator':operator, 'X-CPA-Plugin-Generation':String(generation)};
+  if (entry.artifact_sha256) headers['X-CPA-Plugin-SHA256'] = entry.artifact_sha256;
+  await loadPage();
+  $('login').hidden = true;
+  $('session').hidden = $('workspace').hidden = false;
+}
+
+async function call(op, args = {}) {
+  const path = `/v8/management/plugin-routes/${plugin}/session-guard/api`;
+  const text = await request(path, {method:'POST', headers, body:JSON.stringify({op,...args})});
+  return op === 'view' ? text : JSON.parse(text);
+}
+
+function criteria() {
+  const query = {session:$('sessionID').value, request_id:$('requestID').value, model:$('model').value, code:$('code').value, action:$('action').value};
+  for (const name of ['from','to']) {
+    if (!$(name).validity.valid) throw {hint:'请填写完整日期与时间。'};
+    if ($(name).value) query[name] = new Date($(name).value).toISOString();
+  }
+  if (query.to) query.to = query.to.replace(/\.000Z$/, '.999999Z');
+  if (query.from && query.to && query.from > query.to) throw {hint:'结束时间不能早于开始时间。'};
+  return query;
+}
+
+function eventRow(event, canView) {
+  const row = document.createElement('tr');
+  function cell(value, note) {
+    const td = row.insertCell();
+    td.textContent = value || '—';
+    if (note) {
+      const detail = document.createElement('small');
+      detail.textContent = note;
+      td.append(document.createElement('br'), detail);
+    }
+  }
+  cell(new Date(event.at).toLocaleString('zh-CN'), `#${event.id}`);
+  cell(event.session_mask, event.request_id);
+  cell(event.model, event.code);
+  cell(actions[event.action] || event.action, reasons[event.reason] || event.reason);
+  cell(sources[event.source] || event.source, event.session_mask && `命中 ${event.hits} 次`);
+  const version = event.version_id;
+  const flags = [event.changed && '异于首次', event.incomplete && '不完整'].filter(Boolean);
+  cell(version && `V${version}`, flags.join(' · '));
+  const available = event.state === 'available';
+  if (available && canView) {
+    const button = document.createElement('button');
+    button.textContent = '查看';
+    button.onclick = () => run(() => openVersion(version));
+    row.insertCell().append(button);
+  } else {
+    const state = event.source === 'management' && !version ? '—' : states[event.state];
+    cell(available ? '无查看权限' : state);
+  }
+  return row;
+}
+
+async function loadPage(cursor) {
+  const submit = cursor === undefined;
+  const query = submit ? criteria() : filter;
+  const page = await call('list', {filter:{...query, cursor:cursor ?? ''}});
+  const rows = (page.events || []).map(event => eventRow(event, page.view));
+  filter = query;
+  if (submit) cursors = [''];
+  else if (cursor === next) cursors.push(cursor);
+  else cursors.pop();
+  next = page.next;
+  $('events').replaceChildren(...rows);
+  $('events').closest('.table').scrollTop = 0;
+  $('empty').hidden = rows.length !== 0;
+  $('settings').hidden = !page.admin;
+  $('audit').textContent = page.audit ? '正文采集已开启' : '正文采集已关闭 · 新请求不采集';
+  $('summary').textContent = `第 ${cursors.length} 页 · ${rows.length} 条`;
+  $('prev').disabled = cursors.length < 2;
+  $('next').disabled = !next;
+}
+
+async function openVersion(id) {
+  closeDetail();
+  const text = await call('view', {version_id:id});
+  $('version').textContent = `脱敏快照 · V${id}`;
+  $('snapshot').textContent = text;
+  $('detail').showModal();
+}
+
+function showSettings(previousLimit) {
+  const confirm = previousLimit !== undefined;
+  const settings = preview.settings;
+  $('revision').textContent = `修订 ${settings.revision} · ${preview.count} 份快照`;
+  $('mode').value = settings.mode;
+  $('warning').value = settings.warning;
+  $('maximum').value = settings.max_snapshots;
+  $('mode').disabled = $('warning').disabled = $('maximum').disabled = confirm;
+  $('preview').hidden = confirm;
+  $('save').hidden = $('impact').hidden = !confirm;
+  if (confirm) $('impact').textContent = `上限 ${previousLimit} → ${settings.max_snapshots}。确认后立即生效，将永久删除 ${preview.deletes} 份快照，无法恢复。`;
+}
+
+async function saveSettings(confirm) {
+  if (!confirm) {
+    const settings = {revision:preview.settings.revision, mode:$('mode').value, warning:$('warning').value, max_snapshots:$('maximum').valueAsNumber};
+    const previousLimit = preview.settings.max_snapshots;
+    preview = await call('preview', {preview:{settings}});
+    showSettings(previousLimit);
+    return;
+  }
+  const saved = await call('save', {preview, confirm:true});
+  closeEditor();
+  return `设置已生效 · 修订 ${saved.settings.revision}。重新查询可查看最新流水。`;
+}
+
+const local = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+const trusted = location.protocol === 'https:' || (location.protocol === 'http:' && local);
+if (trusted && self.origin === location.origin) $('credentials').hidden = false;
+else notify('请使用可信同源 HTTPS 或本地隧道打开独立标签页。', true);
+$('connect').onclick = () => {
+  if ($('management').reportValidity() && $('operator').reportValidity()) run(connect);
+};
+$('credentials').onkeydown = event => { if (event.key === 'Enter') $('connect').click(); };
+$('logout').onclick = clear;
+window.addEventListener('pagehide', clear);
+$('search').onclick = () => run(() => loadPage());
+$('reset').onclick = () => { resetFilters(); $('search').click(); };
+$('next').onclick = () => run(() => loadPage(next));
+$('prev').onclick = () => run(() => loadPage(cursors.at(-2)));
+$('closeDetail').onclick = $('detail').oncancel = closeDetail;
+$('settings').onclick = () => run(async () => {
+  preview = await call('read');
+  showSettings();
+  $('editor').showModal();
+});
+$('preview').onclick = () => {
+  const warning = $('warning').value;
+  const invalid = !warning.trim() || [...warning].length > 1024;
+  $('warning').setCustomValidity(invalid ? '请输入 1–1024 个字符，不能只含空白。' : '');
+  if ($('warning').reportValidity() && $('maximum').reportValidity()) run(() => saveSettings(false));
+};
+$('save').onclick = () => run(() => saveSettings(true));
+$('cancel').onclick = closeEditor;
+$('editor').oncancel = event => { if (pending) event.preventDefault(); else closeEditor(); };
+</script>
+</body>
+</html>

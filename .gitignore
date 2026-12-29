@@ -9,3 +9,7 @@ snapshots/
 *.log
 *.db*
 *.sqlite*
+*.token
+operators.json
+*.so
+cpa-session-guard.h

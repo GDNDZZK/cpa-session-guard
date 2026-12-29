@@ -1,0 +1,360 @@
+package guard
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	api "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+const (
+	codexFailure = `{"error":{"type":"invalid_request","code":"bio_policy","message":"PRIVATE"},"sequence_number":7}`
+	failedFrame  = `{"type":"response.failed","response":{"status":"failed","error":{"code":"bio_policy"}}}`
+)
+
+func TestPolicy(t *testing.T) {
+	for _, code := range []string{"cyber_policy", "cyber_policy_violation", "bio_policy", "misalignment_policy_violation", "content_policy_violation", "image_content_policy_violation"} {
+		raw := strings.Replace(codexFailure, "bio_policy", code, 1)
+		f, ok := policy([]byte(raw), http.StatusBadRequest, lifecycleSource)
+		if !ok || f.Code != code || f.Source != lifecycleSource || f.Status != http.StatusBadRequest {
+			t.Fatalf("normalized error rejected: %s", code)
+		}
+		if !json.Valid(f.Detail) || bytes.Contains(f.Detail, []byte("PRIVATE")) {
+			t.Fatal("invalid or unredacted detail")
+		}
+	}
+	for _, frame := range []string{failedFrame, `{"type":"error","code":"bio_policy"}`, `{"type":"error","error":{"code":"bio_policy"}}`} {
+		if f, ok := policy([]byte(frame), 0, streamSource); !ok || f.Code != "bio_policy" {
+			t.Fatalf("rejected terminal %s", frame)
+		}
+	}
+	for _, raw := range []string{
+		failedFrame, `{"type":"error","code":"content_policy_violation"}`,
+		`{"error":{"code":"bio_policy","error_type":"rate_limit_error"}}`,
+		`{"error_type":"rate_limit_error","error":{"code":"bio_policy"}}`,
+		"bio_policy", "prefix: " + codexFailure, codexFailure + " {}", codexFailure[:len(codexFailure)-1],
+		`{"error":{"message":"bio_policy"}}`, `{"error":{"code":"BIO_POLICY"}}`, `{"error":{"code":"invalid_prompt"}}`,
+		`{"error":{"code":"bio_policy","\u0063ode":"bio_policy"}}`, `{"body":{"error":{"code":"bio_policy"}}}`,
+		`{"type":"error","code":"bio_policy","error":{"code":"other"}}`, `{"code":"bio_policy"}`,
+		`{"error":{"type":"authentication_error","code":"bio_policy"}}`, `{"status":429,"error":{"code":"bio_policy"}}`,
+		`{"error":{"code":"bio_policy","status_code":403}}`, `{"type":"response.failed","response":{"status":"completed","error":{"code":"bio_policy"}}}`,
+		`{"type":"response.output_text.delta","delta":"bio_policy","error":{"code":"bio_policy"}}`,
+	} {
+		if _, ok := policy([]byte(raw), http.StatusBadRequest, lifecycleSource); ok {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	for _, status := range []int{0, http.StatusOK, http.StatusUnauthorized, http.StatusTooManyRequests} {
+		if _, ok := policy([]byte(codexFailure), status, lifecycleSource); ok {
+			t.Errorf("accepted status %d", status)
+		}
+	}
+}
+
+func TestModes(t *testing.T) {
+	turn := &Turn{Key: Key{Model: "model"}, Endpoint: chatPath}
+	for _, tc := range []struct {
+		r      api.RequestInterceptResponse
+		status int
+		code   string
+	}{{reply(turn, Settings{Mode: modeBlock}), http.StatusBadRequest, "session_flagged"}, {unavailable(), http.StatusServiceUnavailable, "guard_unavailable"}} {
+		if !tc.r.Terminate || tc.r.StatusCode != tc.status || string(tc.r.ResponseBody) != `{"error":{"code":"`+tc.code+`"}}` {
+			t.Fatal("incorrect local error")
+		}
+	}
+	const custom = "notice\n\ndata: [DONE]\n\"ok\""
+	for _, path := range []string{chatPath, responsesPath} {
+		turn.Endpoint = path
+		turn.Stream = false
+		r := reply(turn, Settings{Mode: modeWarning})
+		if !r.Terminate || r.StatusCode != http.StatusOK || r.ResponseHeaders.Get("Content-Type") != jsonMedia {
+			t.Fatal("missing local JSON response")
+		}
+		obj, ok := uniqueObject(r.ResponseBody)
+		if !ok || obj["usage"] != nil || obj["model"] != turn.Key.Model || !bytes.Contains(r.ResponseBody, []byte(defaultWarning)) {
+			t.Fatal("invalid warning")
+		}
+		turn.Stream = true
+		r = reply(turn, Settings{Mode: modeWarning, Warning: custom})
+		if !r.Terminate || r.StatusCode != http.StatusOK || r.ResponseHeaders.Get("Content-Type") != "text/event-stream" {
+			t.Fatal("missing local stream")
+		}
+		frames := strings.Split(strings.TrimSuffix(string(r.ResponseBody), "\n\n"), "\n\n")
+		if path == chatPath {
+			if obj["object"] != "chat.completion" || len(frames) != 3 || frames[2] != "data: [DONE]" {
+				t.Fatal("invalid Chat termination")
+			}
+			first, ok := uniqueObject([]byte(strings.TrimPrefix(frames[0], "data: ")))
+			last, stopped := uniqueObject([]byte(strings.TrimPrefix(frames[1], "data: ")))
+			if !ok || !stopped || first["id"] != last["id"] || !strings.Contains(frames[1], `"finish_reason":"stop"`) {
+				t.Fatal("invalid Chat stream")
+			}
+			delta := first["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+			if delta["content"] != custom || delta["role"] != "assistant" {
+				t.Fatal("invalid Chat delta")
+			}
+			continue
+		}
+		if obj["object"] != "response" || obj["status"] != "completed" {
+			t.Fatal("invalid Responses object")
+		}
+		checkResponseStream(t, frames, custom)
+	}
+}
+
+func checkResponseStream(t *testing.T, frames []string, custom string) {
+	t.Helper()
+	kinds := []string{"created", "output_item.added", "content_part.added", "output_text.delta", "output_text.done", "content_part.done", "output_item.done", "completed"}
+	if len(frames) != len(kinds) {
+		t.Fatalf("unexpected length %d", len(frames))
+	}
+	events := make([]map[string]any, len(frames))
+	for i, frame := range frames {
+		kind := "response." + kinds[i]
+		data, found := strings.CutPrefix(frame, "event: "+kind+"\ndata: ")
+		e, ok := uniqueObject([]byte(data))
+		if !found || !ok || e["type"] != kind || e["sequence_number"] != json.Number(fmt.Sprint(i)) {
+			t.Fatalf("invalid event %d", i)
+		}
+		events[i] = e
+	}
+	created := events[0]["response"].(map[string]any)
+	final := events[7]["response"].(map[string]any)
+	item := final["output"].([]any)[0].(map[string]any)
+	part := item["content"].([]any)[0].(map[string]any)
+	if created["id"] != final["id"] || item["id"] != events[3]["item_id"] || !reflect.DeepEqual(item, events[6]["item"]) {
+		t.Fatal("inconsistent IDs or final item")
+	}
+	if events[3]["delta"] != custom || part["text"] != custom || final["status"] != "completed" {
+		t.Fatal("inconsistent text or final status")
+	}
+}
+
+type flowBackend struct {
+	Backend
+	observed atomic.Int32
+	failure  Failure
+	turn     *Turn
+	hitErr   error
+	writeErr error
+}
+
+func (b *flowBackend) Hit(*Turn) (Settings, bool, error) {
+	return Settings{}, false, b.hitErr
+}
+
+func (b *flowBackend) Observe(turn *Turn, failure Failure) error {
+	b.observed.Add(1)
+	b.failure, b.turn = failure, turn
+	return b.writeErr
+}
+
+func flowGuard(audit bool) (*Guard, *flowBackend, api.RequestInterceptRequest) {
+	backend := &flowBackend{}
+	g := &Guard{cfg: Config{Active: true, SessionHeader: "Session_id", Audit: audit}, backend: backend, pending: make(map[string]*pendingTurn)}
+	r := api.RequestInterceptRequest{
+		RequestID: "request-1", TraceID: "trace", Stream: true, SourceFormat: "openai-response", RequestedModel: "model",
+		Headers: http.Header{"Session_id": {"session"}}, Metadata: map[string]any{"request_path": responsesPath},
+		Body: []byte(`{"instructions":"system","input":"hello"}`),
+	}
+	return g, backend, r
+}
+
+func TestLifecycle(t *testing.T) {
+	g, b, r := flowGuard(true)
+	failed := api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest, Error: codexFailure}
+	for _, outcome := range []api.RequestCompletionOutcome{api.RequestCompletionRejected, api.RequestCompletionCanceled, api.RequestCompletionSucceeded} {
+		if !reflect.DeepEqual(g.Before(r), api.RequestInterceptResponse{}) {
+			t.Fatal("modified passing request")
+		}
+		other := failed
+		other.Outcome = outcome
+		g.Complete(other)
+		g.Complete(failed)
+	}
+	g.Before(r)
+	g.sweep(time.Now().Add(turnTTL))
+	g.Complete(failed)
+	if g.bytes != 0 || len(g.pending) != 0 || b.observed.Load() != 0 {
+		t.Fatal("expired or non-failed request observed")
+	}
+	g.Before(r)
+	first, reserved := g.pending[r.RequestID], g.bytes
+	g.Before(r)
+	if g.pending[r.RequestID] != first || g.bytes != reserved {
+		t.Fatal("replaced duplicate turn")
+	}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { g.Complete(failed) })
+	}
+	wg.Wait()
+	if b.observed.Load() != 1 || b.failure.Source != lifecycleSource || len(g.pending) != 0 || g.bytes != 0 {
+		t.Fatal("completion not committed exactly once")
+	}
+}
+
+func TestStreamEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		err    string
+		want   string
+	}{
+		{"raw JSON", []string{failedFrame[:14], failedFrame[14:]}, "", streamSource},
+		{"SSE", []string{"event: response.failed\r\nda", "ta: " + failedFrame[:24], failedFrame[24:] + "\r\n\r\n"}, codexFailure, streamSource},
+		{"multi data", []string{"data: {\"type\":\"error\",\ndata: \"code\":\"bio_policy\"}\n\n"}, "", streamSource},
+		{"multiple", []string{"data: {\"type\":\"response.created\"}\n\ndata: " + failedFrame + "\n\n"}, "", streamSource},
+		{"CPA lines", []string{"event: response.output_text.done", `data: {"type":"response.output_text.done","text":"hello"}`}, codexFailure, lifecycleSource},
+		{"partial", []string{"data: " + failedFrame[:len(failedFrame)-1]}, "", ""},
+		{"oversize", []string{strings.Repeat(" ", maxFrameBytes) + failedFrame}, "", ""},
+		{"untyped", []string{codexFailure}, "", ""},
+		{"event mismatch", []string{"event: response.completed\ndata: " + failedFrame + "\n\n"}, "", ""},
+		{"conflict", []string{failedFrame}, `{"error":{"code":"invalid_prompt"}}`, ""},
+		{"other terminal", []string{failedFrame, `{"type":"response.completed"}`}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, b, r := flowGuard(true)
+			g.Before(r)
+			g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, ChunkIndex: api.StreamChunkHeaderInitIndex})
+			for i, frame := range tc.frames {
+				body := []byte(frame)
+				resp := g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, ChunkIndex: i, Body: body})
+				if string(body) != frame || !reflect.DeepEqual(resp, api.StreamChunkInterceptResponse{}) {
+					t.Fatal("modified stream")
+				}
+				clear(body)
+			}
+			g.Complete(api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest, Error: tc.err})
+			if b.failure.Source != tc.want {
+				t.Fatalf("source %q, want %q", b.failure.Source, tc.want)
+			}
+			if tc.name == "CPA lines" && !bytes.Contains(b.turn.Output, []byte("hello")) {
+				t.Fatal("lost public output")
+			}
+		})
+	}
+}
+
+func TestStreamFragments(t *testing.T) {
+	frame := "event: response.failed\r\ndata: " + failedFrame + "\r\n\r\n"
+	for i := 1; i < len(frame); i++ {
+		p := &pendingTurn{Turn: &Turn{}}
+		if !p.consume([]byte(frame[:i]), true) || !p.consume([]byte(frame[i:]), true) || p.failure.Code != "bio_policy" {
+			t.Fatalf("lost frame at split %d", i)
+		}
+	}
+	for _, audit := range []bool{true, false} {
+		for _, index := range []int{1, 2} {
+			g, b, r := flowGuard(audit)
+			g.Before(r)
+			g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, Body: []byte("event: response.completed")})
+			g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, ChunkIndex: index, Body: []byte("data: " + failedFrame)})
+			g.Complete(api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest})
+			if b.observed.Load() != 0 {
+				t.Fatal("mismatched event or missing chunk accepted")
+			}
+		}
+	}
+	for _, audit := range []bool{true, false} {
+		p := &pendingTurn{Turn: &Turn{}}
+		header := p.consume([]byte("event: response.failed"), audit)
+		data := p.consume([]byte("data: "+failedFrame), audit)
+		if !header || !data || p.failure.Code != "bio_policy" {
+			t.Fatalf("lost split event with audit=%t", audit)
+		}
+	}
+}
+
+func TestGuardLimits(t *testing.T) {
+	g, b, r := flowGuard(false)
+	g.Before(r)
+	g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, Body: []byte(`data: {"partial":`)})
+	p := g.pending[r.RequestID]
+	if len(p.partial)+len(p.Output)+len(p.Request) != 0 {
+		t.Fatal("retained body without audit permission")
+	}
+	g.bytes = maxPendingBytes
+	other := r
+	other.RequestID = "another"
+	if g.Before(other).StatusCode != http.StatusServiceUnavailable {
+		t.Fatal("accepted over budget")
+	}
+	b.writeErr = ErrUnavailable
+	g.Complete(api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest, Error: codexFailure})
+	if !g.fault.Load() || g.Before(r).StatusCode != http.StatusServiceUnavailable {
+		t.Fatal("failed to latch Observe error")
+	}
+	r.SourceFormat = "other"
+	if g.Before(r).Terminate {
+		t.Fatal("blocked unrelated request")
+	}
+	g, b, r = flowGuard(false)
+	b.hitErr = ErrUnavailable
+	if g.Before(r).StatusCode != http.StatusServiceUnavailable || !g.fault.Load() {
+		t.Fatal("failed to latch Hit error")
+	}
+}
+
+func TestGuardNew(t *testing.T) {
+	g, err := New(Config{})
+	if err != nil || g.Close() != nil {
+		t.Fatal("inactive guard requires files")
+	}
+	cfg := Config{Active: true, Audit: true, SessionHeader: "Authorization", Root: t.TempDir()}
+	if _, err := New(cfg); !errors.Is(err, ErrInvalid) {
+		t.Fatal("accepted sensitive session header")
+	}
+	cfg.SessionHeader = "Session_id"
+	if err := os.Chmod(cfg.Root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"data", "keys"} {
+		if err := os.Mkdir(filepath.Join(cfg.Root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cfg.Root, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("keys/operators.json", `{"operators":[{"id":"viewer","sha256":"`+strings.Repeat("1", 64)+`"}]}`)
+	if _, err := New(cfg); !errors.Is(err, ErrDenied) {
+		t.Fatalf("audit not denied: %v", err)
+	}
+	cfg.Audit = false
+	write("keys/index.key", strings.Repeat("1", 32))
+	write("keys/audit.key", strings.Repeat("2", 32))
+	write("data/initialize", "")
+	g, err = New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, r := flowGuard(false)
+	g.Before(r)
+	g.Complete(api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest, Error: codexFailure})
+	r.RequestID = "hit"
+	if hit := g.Before(r); !hit.Terminate || hit.StatusCode != http.StatusOK {
+		t.Error("missing local warning")
+	}
+	r.RequestID, r.RequestedModel = "pass", "different"
+	if g.Before(r).Terminate {
+		t.Error("blocked different model")
+	}
+	if err := errors.Join(g.Close(), g.Close()); err != nil || g.bytes != 0 || len(g.pending) != 0 {
+		t.Fatal("shutdown failed", err)
+	}
+}

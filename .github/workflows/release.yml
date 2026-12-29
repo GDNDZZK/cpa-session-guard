@@ -15,7 +15,7 @@ jobs:
   package:
     if: github.event.deleted == false
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     outputs:
       commit: ${{ steps.checkout.outputs.commit }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
@@ -32,24 +32,13 @@ jobs:
           set -euo pipefail
           [[ $COMMIT == "$GITHUB_SHA" ]] || { echo 'Unexpected checkout commit' >&2; exit 1; }
           bash scripts/package.sh validate "$GITHUB_REF_NAME"
-      - name: Check repository and detect Go module
-        id: repo
-        run: bash scripts/check.sh repo
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: steps.repo.outputs.has_go == 'true'
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Check Go packages
-        if: steps.repo.outputs.has_go == 'true'
-        run: bash scripts/check.sh go
-      - name: Build release assets
-        run: bash scripts/package.sh build "$GITHUB_REF_NAME" "$RUNNER_TEMP/dist"
+      - name: Check, package both architectures and test amd64 on CPA v8.1.39
+        run: bash scripts/ci.sh "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
         with:
           name: dist-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/dist
+          path: ${{ runner.temp }}/guard/dist
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
@@ -78,14 +67,10 @@ jobs:
           fail() { echo "$1" >&2; exit 1; }
           tag=$GITHUB_REF_NAME
           prefix=cpa-session-guard-$tag
-          assets=(SHA256SUMS "$prefix-source.tar.gz")
-          notes='Source only. No prebuilt binaries are included.'
+          assets=(SHA256SUMS "$prefix-source.tar.gz" "$prefix-linux-amd64.tar.gz" "$prefix-linux-arm64.tar.gz")
+          notes='Linux ABI v2 plugins: amd64 tested on CPA v8.1.39; arm64 cross-built and ELF-checked.'
           shopt -s nullglob dotglob
           files=(*)
-          if (( ${#files[@]} == 4 )); then
-            assets+=("$prefix-linux-amd64.tar.gz" "$prefix-linux-arm64.tar.gz")
-            notes='Includes source and Linux binaries for amd64 and arm64.'
-          fi
           (( ${#files[@]} == ${#assets[@]} )) || fail 'Unexpected release files'
           for asset in "${assets[@]}"; do
             [[ -f $asset && ! -L $asset && -s $asset ]] || fail "Invalid or missing asset: $asset"
