@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags: ['**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify event commit and release tag
+        env:
+          COMMIT: ${{ steps.checkout.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ $COMMIT == "$GITHUB_SHA" ]] || { echo 'Unexpected checkout commit' >&2; exit 1; }
+          bash scripts/package.sh validate "$GITHUB_REF_NAME"
+      - name: Check repository and detect Go module
+        id: repo
+        run: bash scripts/check.sh repo
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.repo.outputs.has_go == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check Go packages
+        if: steps.repo.outputs.has_go == 'true'
+        run: bash scripts/check.sh go
+      - name: Build release assets
+        run: bash scripts/package.sh build "$GITHUB_REF_NAME" "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: dist-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - name: Verify assets and publish release
+        working-directory: ${{ runner.temp }}/dist
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.package.outputs.commit }}
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          fail() { echo "$1" >&2; exit 1; }
+          tag=$GITHUB_REF_NAME
+          prefix=cpa-session-guard-$tag
+          assets=(SHA256SUMS "$prefix-source.tar.gz")
+          notes='Source only. No prebuilt binaries are included.'
+          shopt -s nullglob dotglob
+          files=(*)
+          if (( ${#files[@]} == 4 )); then
+            assets+=("$prefix-linux-amd64.tar.gz" "$prefix-linux-arm64.tar.gz")
+            notes='Includes source and Linux binaries for amd64 and arm64.'
+          fi
+          (( ${#files[@]} == ${#assets[@]} )) || fail 'Unexpected release files'
+          for asset in "${assets[@]}"; do
+            [[ -f $asset && ! -L $asset && -s $asset ]] || fail "Invalid or missing asset: $asset"
+          done
+          sha256sum -- *.tar.gz | cmp - SHA256SUMS || fail 'Checksum manifest mismatch'
+
+          verify_tag() {
+            local sha
+            sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
+            [[ $sha == "$COMMIT" ]] || fail 'Tag no longer points to the packaged commit'
+          }
+          verify_tag
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -r --arg tag "$tag" '.[] | select(.tag_name == $tag) | .id')
+          [[ -z $existing ]] || fail 'A release or draft already exists for this tag'
+
+          flags=()
+          if [[ $tag == *-* ]]; then flags=(--prerelease --latest=false); fi
+          gh release create "$tag" --verify-tag --draft "${flags[@]}" \
+            --generate-notes --notes "$notes" "${assets[@]}"
+          expected=$(stat -c '%n %s uploaded' "${assets[@]}" | sort)
+          actual=$(gh release view "$tag" --json isDraft,assets |
+            jq -er 'select(.isDraft) | .assets[] | "\(.name) \(.size) \(.state)"' | sort)
+          [[ $actual == "$expected" ]] || fail 'Draft assets differ from verified files'
+          verify_tag
+          gh release edit "$tag" --draft=false "${flags[@]}"

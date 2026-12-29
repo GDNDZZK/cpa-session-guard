@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check repository and detect Go module
+        id: repo
+        run: bash scripts/check.sh repo
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.repo.outputs.has_go == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check Go packages
+        if: steps.repo.outputs.has_go == 'true'
+        run: bash scripts/check.sh go
+      - name: Dry-run release packaging
+        run: bash scripts/package.sh build v0.0.0-ci "$RUNNER_TEMP/dist"
