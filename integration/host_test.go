@@ -41,13 +41,17 @@ const (
 	sessionHeader  = "Session_id"
 	model          = "test-codex"
 	system         = "synthetic-system-marker"
-	prompt         = "synthetic-prompt-marker"
+	promptMarker   = "synthetic-prompt-marker"
+	prompt         = `  { "note": "` + promptMarker + `" }  `
+	hidden         = "synthetic-hidden-marker"
+	cookie         = "synthetic-cookie-marker"
 	partial        = "synthetic-partial"
 	normal         = "synthetic-success"
 	refusalText    = "I cannot answer this."
 	deltaType      = "response.output_text.delta"
 	policyCode     = "content_policy_violation"
-	policyError    = `{"code":"` + policyCode + `","type":"invalid_request_error","message":"synthetic failure"}`
+	failureMessage = "synthetic failure"
+	policyError    = `{"code":"` + policyCode + `","type":"invalid_request_error","message":"` + failureMessage + `","param":"input"}`
 	data           = "data: "
 	frameEnd       = "\n\n"
 	failed         = data + `{"type":"response.failed","response":{"id":"resp_test","status":"failed","error":` + policyError + `}}` + frameEnd
@@ -67,7 +71,8 @@ var (
 	late    = fixture{http.StatusOK, delta + failed}
 	refusal = fixture{http.StatusOK, strings.Replace(completed, normal, refusalText, 1)}
 	unknown = fixture{http.StatusBadRequest, `{"error":{"code":"unknown_code","message":"` + policyCode + `"}}`}
-	limited = fixture{http.StatusTooManyRequests, `{"error":` + policyError + `}`}
+	// CPA logs the unflagged 429 message even in commercial mode. Give it a distinct marker.
+	limited = fixture{http.StatusTooManyRequests, strings.Replace(policy.body, failureMessage, "synthetic rate limit", 1)}
 )
 
 type host struct {
@@ -111,7 +116,7 @@ func (h *host) install() {
 	h.digest = fmt.Sprintf("%x", sha256.Sum256(artifact))
 	check(t, os.WriteFile(filepath.Join(platform, pluginID+".so"), artifact, 0600))
 
-	h.root = filepath.Join(dir, ".session-guard")
+	h.root = filepath.Join(h.dir, "session-guard")
 	keys := filepath.Join(h.root, "keys")
 	dataDir := filepath.Join(h.root, "data")
 	check(t, os.MkdirAll(keys, 0700))
@@ -128,7 +133,7 @@ func (h *host) install() {
 	}
 	h.admin = fmt.Sprintf("%x", freshKey())
 	h.viewer = fmt.Sprintf("%x", freshKey())
-	operators := fmt.Sprintf(`{"audit":true,"operators":[{"id":"admin","admin":true,"sha256":"%x"},{"id":"reader","view":true,"sha256":"%x"}]}`, sha256.Sum256([]byte(h.admin)), sha256.Sum256([]byte(h.viewer)))
+	operators := fmt.Sprintf(`{"audit":true,"original":true,"operators":[{"id":"admin","admin":true,"sha256":"%x"},{"id":"reader","view":true,"sha256":"%x"}]}`, sha256.Sum256([]byte(h.admin)), sha256.Sum256([]byte(h.viewer)))
 	check(t, os.WriteFile(filepath.Join(keys, "operators.json"), []byte(operators), 0600))
 }
 
@@ -250,12 +255,35 @@ func (h *host) start(enabled bool) func() {
 	return nil
 }
 
+func (h *host) checkPrivate(data []byte, source string) {
+	h.t.Helper()
+	markers := []string{promptMarker, system, primarySession, hidden, cookie, failureMessage, accessKey, managementKey, h.admin, h.viewer, partial}
+	for _, marker := range markers {
+		if bytes.Contains(data, []byte(marker)) {
+			h.t.Errorf("plaintext test data in %s", source)
+		}
+	}
+}
+
+func (h *host) checkDatabase() {
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		path := filepath.Join(h.root, "data", "session-guard.db"+suffix)
+		info, err := os.Stat(path)
+		check(h.t, err)
+		if info.Mode() != 0600 {
+			h.t.Fatalf("wrong permissions: %s %v", path, info.Mode())
+		}
+		b, err := os.ReadFile(path)
+		check(h.t, err)
+		h.checkPrivate(b, path)
+	}
+}
+
 func (h *host) checkLogs(console []byte) {
 	checkText := func(b []byte) {
-		for _, marker := range []string{prompt, system, primarySession, h.admin, h.viewer, partial, warning} {
-			if bytes.Contains(b, []byte(marker)) {
-				h.t.Fatal("plaintext test data in logs")
-			}
+		h.checkPrivate(b, "logs")
+		if bytes.Contains(b, []byte(warning)) {
+			h.t.Error("warning in logs")
 		}
 	}
 	checkText(console)
@@ -313,14 +341,14 @@ type turn struct {
 
 func (h *host) send(q turn, f fixture, wantCalls int64) result {
 	h.t.Helper()
-	template := `{"model":%q,"stream":%t,"instructions":%q,"input":%q}`
+	template := `{"model":%q,"stream":%t,"instructions":%q,"input":%q,"reasoning":{"summary":"` + hidden + `"}}`
 	if q.path == chat {
 		template = `{"model":%q,"stream":%t,"messages":[{"role":"system","content":%q},{"role":"user","content":%q}]}`
 	}
 	body := fmt.Sprintf(template, q.model, q.stream, q.system, prompt)
 	h.reply.Store(f)
 	start := h.calls.Load()
-	res := h.request(q.path, accessKey, body, map[string]string{sessionHeader: q.session})
+	res := h.request(q.path, accessKey, body, map[string]string{sessionHeader: q.session, "Cookie": "test=" + cookie})
 	if got := h.calls.Load() - start; got != wantCalls {
 		h.t.Errorf("%s: got %d upstream calls, want %d; HTTP %d", q.path, got, wantCalls, res.status)
 	}
@@ -411,7 +439,8 @@ func (h *host) events(session string) []event {
 	t := h.t
 	query := fmt.Sprintf(`{"op":"list","filter":{"session":%q}}`, session)
 	body := h.adminCall(h.viewer, query).expect(t, http.StatusOK, jsonType)
-	if strings.Contains(body, prompt) || strings.Contains(body, session) {
+	h.checkPrivate([]byte(body), "metadata")
+	if strings.Contains(body, session) {
 		t.Fatal("plaintext in metadata")
 	}
 	var list struct{ Events []event }
@@ -419,7 +448,7 @@ func (h *host) events(session string) []event {
 	return list.Events
 }
 
-func (h *host) waitFlag(q turn) string {
+func (h *host) waitFlag(q turn) int64 {
 	t := h.t
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		rows := h.events(q.session)
@@ -435,12 +464,56 @@ func (h *host) waitFlag(q turn) string {
 			t.Fatalf("unexpected failure evidence: %+v", e)
 		}
 		t.Logf("%s: %s %s via %s", q.session, e.Reason, e.Code, e.Source)
-		view := fmt.Sprintf(`{"op":"view","version_id":%d}`, e.Version)
-		h.adminCall(h.admin, view).expect(t, http.StatusForbidden, jsonType)
-		return h.adminCall(h.viewer, view).expect(t, http.StatusOK, jsonType, prompt, policyCode)
+		return e.Version
 	}
 	t.Fatalf("timed out waiting for flag: %s", q.session)
-	return ""
+	return 0
+}
+
+func (h *host) viewOriginal(q turn, version int64) string {
+	t := h.t
+	view := fmt.Sprintf(`{"op":"view","version_id":%d}`, version)
+	denied := h.adminCall(h.admin, view).expect(t, http.StatusForbidden, jsonType)
+	h.checkPrivate([]byte(denied), "denied view")
+	body := h.adminCall(h.viewer, view).expect(t, http.StatusOK, jsonType)
+	for _, marker := range []string{accessKey, cookie, hidden} {
+		if strings.Contains(body, marker) {
+			t.Fatal("authentication or hidden data in decrypted snapshot")
+		}
+	}
+
+	type message struct{ Role, Content string }
+	var s struct {
+		Session string `json:"business_session_id"`
+		Mode    string `json:"capture_mode"`
+		Request struct {
+			Instructions, Input string
+			Messages            []message
+		}
+		Failure struct {
+			Code   string
+			Detail struct{ Field, Type, Message, Param string }
+		}
+	}
+	check(t, json.Unmarshal([]byte(body), &s))
+	if s.Mode != "original" || s.Session != q.session {
+		t.Fatal("wrong capture mode or business session")
+	}
+	if q.path == chat {
+		if !slices.Equal(s.Request.Messages, []message{{"system", q.system}, {"user", prompt}}) {
+			t.Fatal("Chat messages changed")
+		}
+	} else if s.Request.Instructions != q.system || s.Request.Input != prompt {
+		t.Fatal("Responses instructions or input changed")
+	}
+	d := s.Failure.Detail
+	if s.Failure.Code != policyCode || d.Field != "error.code" {
+		t.Fatal("missing policy evidence")
+	}
+	if d.Type != "invalid_request_error" || d.Message != failureMessage || d.Param != "input" {
+		t.Fatal("public error details changed")
+	}
+	return body
 }
 
 func checkDelta(t *testing.T, snapshot string) {
@@ -552,17 +625,18 @@ func TestCPA8139(t *testing.T) {
 	q := turn{responses, primarySession, model, system, false}
 	h.send(q, success, 1).expect(t, http.StatusOK, jsonType, normal)
 	h.send(q, policy, 1).expect(t, http.StatusBadRequest, jsonType, policyCode)
-	h.waitFlag(q)
+	version := h.waitFlag(q)
+	original := h.viewOriginal(q, version)
 	h.checkWarnings()
 
 	before := turn{chat, "sse-before", model, system, true}
 	h.send(before, early, 1).expect(t, http.StatusBadRequest, jsonType, policyCode)
-	h.waitFlag(before)
+	h.viewOriginal(before, h.waitFlag(before))
 	h.send(before, success, 0).expect(t, http.StatusOK, sseType, warning)
 
 	mid := turn{responses, "sse-mid", model, system, true}
 	h.send(mid, late, 1).expect(t, http.StatusOK, sseType, partial, "event: error", policyCode)
-	checkDelta(t, h.waitFlag(mid))
+	checkDelta(t, h.viewOriginal(mid, h.waitFlag(mid)))
 	h.send(mid, success, 0).expect(t, http.StatusOK, sseType, warning)
 
 	h.setBlock()
@@ -571,11 +645,16 @@ func TestCPA8139(t *testing.T) {
 	if h.inspect(true) != h.generation {
 		t.Fatal("unexpected plugin reload")
 	}
+	h.checkDatabase()
 	stop()
 
 	stop = h.start(true)
 	h.generation = h.inspect(true)
 	h.checkBlocks()
+	if h.viewOriginal(q, version) != original {
+		t.Fatal("original snapshot changed after CPA restart")
+	}
+	h.checkDatabase()
 	stop()
 
 	stop = h.start(false)

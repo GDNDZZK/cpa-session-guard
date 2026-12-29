@@ -36,6 +36,7 @@ var (
 
 type operatorFile struct {
 	Audit     bool `json:"audit"`
+	Original  bool `json:"original"`
 	Operators []struct {
 		ID     string `json:"id"`
 		SHA256 string `json:"sha256"`
@@ -125,7 +126,7 @@ func loadActors(root string) (map[[32]byte]Actor, bool, error) {
 		seen[op.ID] = true
 		actors[key] = Actor{ID: op.ID, View: op.View, Admin: op.Admin}
 	}
-	return actors, file.Audit, nil
+	return actors, file.Audit && file.Original, nil
 }
 
 func (g *Guard) actor(h http.Header) Actor {

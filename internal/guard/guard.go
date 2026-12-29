@@ -2,6 +2,7 @@ package guard
 
 import (
 	"bytes"
+	"encoding/json"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -42,14 +43,15 @@ type Guard struct {
 
 type pendingTurn struct {
 	*Turn
-	expires  time.Time
-	reserved int
-	next     int
-	partial  []byte
-	lost     bool
-	event    string
-	terminal bool
-	failure  Failure
+	expires    time.Time
+	reserved   int
+	next       int
+	partial    []byte
+	lost       bool
+	event      string
+	terminal   bool
+	outputSeen bool
+	failure    Failure
 }
 
 var sessionField = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -312,16 +314,100 @@ func (p *pendingTurn) frame(frame []byte, audit bool) bool {
 	}
 	p.event = ""
 	if audit {
+		before := len(p.Output)
 		p.Append(data, time.Now().UTC())
+		if len(p.Output) > before && (kind == "response.output_text.done" || kind == "response.refusal.done") {
+			p.outputSeen = true
+		}
 	}
 	switch kind {
 	case "error", "response.failed":
 		p.terminal = true
-		p.failure, _ = policyObject(obj, 0, streamSource)
+		var verified bool
+		p.failure, verified = policyObject(obj, 0, streamSource)
+		if audit && verified {
+			p.addPublicError(&p.failure, obj)
+		}
 	case "response.completed", "response.done", "response.incomplete":
 		p.terminal = true
 	}
 	return true
+}
+
+// Follow the verified code's parent; never merge an envelope or a second source.
+func (t *Turn) addPublicError(f *Failure, obj map[string]any) {
+	resp, _ := obj["response"].(map[string]any)
+	if resp != nil {
+		obj = resp
+	}
+	if nested, ok := obj["error"].(map[string]any); ok {
+		obj = nested
+	}
+	privateResponse := !publicChannel(resp) || privateObject(resp)
+	if privateResponse || !publicChannel(obj) || privateObject(obj) {
+		t.exclude("error: private object")
+		return
+	}
+
+	detail, ok := uniqueObject(f.Detail)
+	if !ok {
+		t.note(&t.Missing, "error: invalid detail")
+		return
+	}
+
+	fields := []string{"type", "message", "param"}
+	message, _ := obj["message"].(string)
+	param, _ := obj["param"].(string)
+	if privateErrorPair(message, param) {
+		t.exclude("error: combined text")
+		fields = []string{"type"}
+	}
+	for _, name := range fields {
+		path := "error." + name
+		value, seen := obj[name]
+		if !seen {
+			t.note(&t.Missing, path+": not observed")
+			continue
+		}
+		if name == "param" && value == nil {
+			detail[name] = nil
+			continue
+		}
+		text, valid := value.(string)
+		if !valid || t.clean(path, text, 0, false) != text {
+			t.note(&t.Missing, path+": excluded")
+			continue
+		}
+		detail[name] = text
+	}
+
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		t.note(&t.Missing, "error: encoding failed")
+		return
+	}
+	if len(t.Output)+len(raw) > maxOutput {
+		t.Truncated = true
+		t.note(&t.Missing, "error: size limit")
+		return
+	}
+	f.Detail = raw
+}
+
+// A parameter can name a credential or carry the other half of its value.
+func privateErrorPair(message, param string) bool {
+	if message == "" || param == "" {
+		return false
+	}
+	if privateField.MatchString(param) {
+		return true
+	}
+	for _, joined := range []string{message + param, param + message} {
+		if secretText.MatchString(joined) || unsafeLink(joined) {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Guard) take(id string) *pendingTurn {
@@ -349,22 +435,33 @@ func (g *Guard) Complete(r api.RequestCompletion) {
 	if p == nil || r.Outcome != api.RequestCompletionFailed {
 		return
 	}
-	f, ok := p.evidence(r)
+	f, ok := p.evidence(r, g.cfg.Audit)
 	if !ok {
 		g.gaps.Add(1)
 		return
+	}
+	if g.cfg.Audit && !p.outputSeen {
+		p.note(&p.Missing, "output: not observed")
 	}
 	if err := g.backend.Observe(p.Turn, f); err != nil {
 		g.storageFault()
 	}
 }
 
-func (p *pendingTurn) evidence(r api.RequestCompletion) (Failure, bool) {
+func (p *pendingTurn) evidence(r api.RequestCompletion, audit bool) (Failure, bool) {
 	if len(r.Error) > maxFrameBytes {
 		return Failure{}, false
 	}
 	if !p.terminal {
-		return policy([]byte(r.Error), r.StatusCode, lifecycleSource)
+		obj, valid := uniqueObject([]byte(r.Error))
+		if !valid {
+			return Failure{}, false
+		}
+		f, ok := policyObject(obj, r.StatusCode, lifecycleSource)
+		if ok && audit {
+			p.addPublicError(&f, obj)
+		}
+		return f, ok
 	}
 	f := p.failure
 	if f.Code == "" || r.StatusCode == http.StatusTooManyRequests || r.StatusCode == http.StatusUnauthorized {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -242,6 +243,85 @@ func TestStreamEvidence(t *testing.T) {
 			}
 			if tc.name == "CPA lines" && !bytes.Contains(b.turn.Output, []byte("hello")) {
 				t.Fatal("lost public output")
+			}
+		})
+	}
+
+	const (
+		public    = `"code":"bio_policy","type":"invalid_request_error","message":"  拒绝\n原文 https://example.invalid/help  ","param":"input[0]"`
+		lifecycle = `{"error":{` + public + `,"reasoning":"HIDDEN","headers":{"x":"HIDDEN"}},"message":"HIDDEN"}`
+		refusal   = `{"type":"response.refusal.done","refusal":"  公开拒答\n"}`
+	)
+	for _, tc := range []struct {
+		name, frame, err, field, typ string
+	}{
+		{"lifecycle detail", "", lifecycle, "error.code", "invalid_request_error"},
+		{"SSE response detail", `{"type":"response.failed","response":{"error":{` + public + `},"reasoning":"HIDDEN"}}`, codexFailure, "response.error.code", "invalid_request_error"},
+		{"SSE nested detail", `{"type":"error","error":{` + public + `},"message":"HIDDEN"}`, "", "error.code", "invalid_request_error"},
+		{"SSE flat detail", `{"type":"error","code":"bio_policy","message":"  拒绝\n原文 https://example.invalid/help  ","param":"input[0]"}`, "", "code", "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, audit := range []bool{true, false} {
+				g, b, r := flowGuard(audit)
+				g.Before(r)
+				g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, Body: []byte(refusal)})
+				if tc.frame != "" {
+					g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, ChunkIndex: 1, Body: []byte("data: " + tc.frame + "\n\n")})
+				}
+				g.Complete(api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest, Error: tc.err})
+				want := map[string]any{"field": tc.field}
+				if audit {
+					want["type"], want["message"], want["param"] = tc.typ, "  拒绝\n原文 https://example.invalid/help  ", "input[0]"
+				}
+				detail, ok := uniqueObject(b.failure.Detail)
+				if !ok || !reflect.DeepEqual(detail, want) || incomplete(b.turn) {
+					t.Fatalf("incorrect evidence with audit=%t: %s", audit, b.failure.Detail)
+				}
+				if bytes.Contains(b.turn.Output, []byte(`"text":"  公开拒答\n"`)) != audit {
+					t.Fatal("incorrect public output")
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, frame, err, missing string
+	}{
+		{"no output", "", lifecycle, "output: not observed"},
+		{"delta only", `{"type":"response.output_text.delta","delta":"HIDDEN"}`, lifecycle, "output: not observed"},
+		{"no message", failedFrame, "", "error.message: not observed"},
+		{"no type", refusal, `{"error":{"code":"bio_policy","message":"denied","param":null}}`, "error.type: not observed"},
+		{"no param", refusal, codexFailure, "error.param: not observed"},
+		{"private parent", `{"type":"response.failed","response":{"channel":"analysis","error":{"code":"bio_policy","message":"HIDDEN"}}}`, "", "error: private object"},
+		{"private role", refusal, `{"error":{"role":"internal","code":"bio_policy","message":"HIDDEN"}}`, "error: private object"},
+		{"credentials", refusal, `{"error":{"code":"bio_policy","message":"Bearer HIDDEN"}}`, "error.message: excluded"},
+		{"private param", refusal, `{"error":{"code":"bio_policy","param":"<analysis>HIDDEN"}}`, "error.param: excluded"},
+		{"nested secret", refusal, `{"error":{"code":"bio_policy","message":"{\"reasoning\":\"HIDDEN\"}"}}`, "error.message: excluded"},
+		{"private URL", refusal, `{"error":{"code":"bio_policy","message":"https://example.invalid/?id=HIDDEN"}}`, "error.message: excluded"},
+		{"split secret", refusal, `{"error":{"code":"bio_policy","message":"Bea","param":"rer HIDDEN"}}`, "error: combined text"},
+		{"sensitive pair", refusal, `{"error":{"code":"bio_policy","param":"Authorization","message":"HIDDEN"}}`, "error: combined text"},
+		{"wrong shape", refusal, `{"error":{"code":"bio_policy","message":{"text":"HIDDEN"}}}`, "error.message: excluded"},
+		{"size limit", refusal, `{"error":{"code":"bio_policy","message":"` + strings.Repeat("<", maxOutput/4) + `"}}`, "error: size limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, b, r := flowGuard(true)
+			r.Stream = tc.frame != ""
+			g.Before(r)
+			if r.Stream {
+				g.Chunk(api.StreamChunkInterceptRequest{RequestID: r.RequestID, Body: []byte(tc.frame)})
+			}
+			g.Complete(api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest, Error: tc.err})
+			if b.failure.Code != "bio_policy" || !json.Valid(b.failure.Detail) || !slices.Contains(b.turn.Missing, tc.missing) {
+				t.Fatalf("lost failure or missing %q", tc.missing)
+			}
+			if bytes.Contains(b.failure.Detail, []byte("HIDDEN")) || bytes.Contains(b.turn.Output, []byte("HIDDEN")) {
+				t.Fatal("retained private data")
+			}
+			if tc.name == "no type" && !bytes.Contains(b.failure.Detail, []byte(`"param":null`)) {
+				t.Fatal("lost explicit null parameter")
+			}
+			if tc.name == "size limit" && (!b.turn.Truncated || len(b.failure.Detail) > maxOutput) {
+				t.Fatal("unreported error overflow")
 			}
 		})
 	}

@@ -109,7 +109,7 @@ func configure(in lifecycle) (registration, error) {
 			GitHubRepository: "https://github.com/GDNDZZK/cpa-session-guard",
 			ConfigFields: []api.ConfigField{
 				{Name: "active", Type: api.ConfigFieldTypeBoolean, Default: false, Description: "Enable protection on trusted single-tenant routes."},
-				{Name: "audit", Type: api.ConfigFieldTypeBoolean, Default: false, Description: "Retain redacted snapshots with local operator approval."},
+				{Name: "audit", Type: api.ConfigFieldTypeBoolean, Default: false, Description: "Retain approved original fields and non-authenticating business session IDs. Requires audit and original in operators.json."},
 				{Name: "session_header", Type: api.ConfigFieldTypeString, Description: "Trusted session header name, required when active."},
 			},
 		},

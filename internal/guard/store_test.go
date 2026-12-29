@@ -63,7 +63,7 @@ func storeCount(t *testing.T, s *Store, query string, want int) {
 func storeTurn(id, version int) *Turn {
 	return &Turn{
 		ID: fmt.Sprintf("request-%d", id), Endpoint: "/v1/responses",
-		Key:     Key{Session: "private-session-token", Model: "model-1", System: sha256.Sum256([]byte("system"))},
+		Key:     Key{Session: "private-business-session", Model: "model-1", System: sha256.Sum256([]byte("system"))},
 		Request: json.RawMessage(fmt.Sprintf(`{"input":"private-content-%d"}`, version)),
 	}
 }
@@ -136,7 +136,8 @@ func TestRecord(t *testing.T) {
 	if bytes.Contains(metadata, []byte("private-")) {
 		t.Fatal("list leaked plaintext")
 	}
-	for i, wantLocal := range []bool{false, true} {
+	for i, want := range []*Turn{a, b} {
+		wantLocal := want == b
 		plain, err := s.View(storeViewer, page.Events[i].VersionID, rand.Text())
 		storeOK(t, err)
 		var snap snapshot
@@ -144,8 +145,14 @@ func TestRecord(t *testing.T) {
 		if snap.LocalNotSent != wantLocal || (snap.Failure == nil) != wantLocal || snap.CompleteForReceived == wantLocal {
 			t.Fatal("wrong snapshot manifest")
 		}
-		if !wantLocal && (snap.RequestID != a.ID || !bytes.Equal(snap.Output, a.Output)) {
-			t.Fatal("A was overwritten")
+		if snap.CaptureMode != "original" || snap.BusinessSessionID != want.Key.Session {
+			t.Fatal("missing original mode or business session")
+		}
+		if snap.RequestID != want.ID || !bytes.Equal(snap.Request, want.Request) {
+			t.Fatal("wrong first request for version")
+		}
+		if !wantLocal && (!bytes.Equal(snap.Output, a.Output) || !bytes.Equal(snap.Failure.Detail, storeFailure.Detail)) {
+			t.Fatal("first output or failure was overwritten")
 		}
 	}
 	checkStorePrivacy(t, cfg)
@@ -159,6 +166,42 @@ func TestRecord(t *testing.T) {
 		t.Fatalf("hit after audit stopped: %v %v", hit, err)
 	}
 	storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 2)
+
+	t.Run("legacy ciphertext and identical original request", func(t *testing.T) {
+		cfg := storeConfig(t)
+		s := openTestStore(t, cfg)
+		storeOK(t, s.Observe(a, storeFailure))
+
+		// Pin the pre-original wire format, AAD and digest domain independently of seal.
+		legacy := []byte(`{"request_id":"request-1","endpoint":"/v1/responses","stream":false,` +
+			`"request":{"input":"private-content-1"},"complete_for_received":true,"truncated":false,` +
+			`"missing_fields":[],"external_refs":[],"redactions":[],"output":["private-output"],` +
+			`"failure":{"code":"bio_policy","source":"lifecycle","status":0,"detail":{"field":"error.code"}},"local_not_sent":false}`)
+		sealed := s.aead.Seal(nil, nil, legacy, []byte("snapshot:1:"+s.keyID+":1:request-1"))
+		_, err := s.db.Exec("UPDATE audit_snapshots SET format=1, nonce=?, ciphertext=?", sealed[:nonceBytes], sealed[nonceBytes:])
+		storeOK(t, err)
+		_, err = s.db.Exec("UPDATE context_versions SET context_hash=?", s.digest("context", a.Request))
+		storeOK(t, err)
+		storeOK(t, s.Close())
+
+		s = openTestStore(t, cfg)
+		storeOK(t, s.Observe(storeTurn(2, 1), storeFailure))
+		storeCount(t, s, "SELECT count(*) FROM flagged_sessions", 1)
+		storeCount(t, s, "SELECT count(*) FROM audit_snapshots", 2)
+		old, err := s.View(storeViewer, 1, "legacy")
+		storeOK(t, err)
+		if !bytes.Equal(old, legacy) {
+			t.Fatal("legacy snapshot was rewritten")
+		}
+		plain, err := s.View(storeViewer, 2, "original")
+		storeOK(t, err)
+		var current snapshot
+		storeOK(t, json.Unmarshal(plain, &current))
+		if current.CaptureMode != "original" || current.RequestID != "request-2" {
+			t.Fatal("new request reused legacy snapshot")
+		}
+		checkStorePrivacy(t, cfg)
+	})
 
 	t.Run("concurrent observations", func(t *testing.T) {
 		s := openTestStore(t, storeConfig(t))

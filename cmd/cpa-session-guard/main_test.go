@@ -146,11 +146,11 @@ func TestReconfigure(t *testing.T) {
 		}
 		write("keys/"+name+".key", key)
 	}
-	permit := func(audit bool) {
-		data := fmt.Sprintf(`{"audit":%t,"operators":[{"id":"test","sha256":"%x","admin":true}]}`, audit, sha256.Sum256([]byte("test")))
+	permit := func(permissions string) {
+		data := fmt.Sprintf(`{%s,"operators":[{"id":"test","sha256":"%x","admin":true}]}`, permissions, sha256.Sum256([]byte("test")))
 		write("keys/operators.json", []byte(data))
 	}
-	permit(false)
+	permit(`"audit":false`)
 	const active = "active: true\nsession_header: X-Session-ID\n"
 	var reg hostRegistration
 	invoke(t, pluginabi.MethodPluginRegister, configRequest(active), &reg)
@@ -171,7 +171,11 @@ func TestReconfigure(t *testing.T) {
 	if err := rpc(t, pluginabi.MethodPluginReconfigure, audit, &reg); err == nil || state.current != current {
 		t.Fatal("audit enabled without permission")
 	}
-	permit(true)
+	permit(`"audit":true`)
+	if err := rpc(t, pluginabi.MethodPluginReconfigure, audit, &reg); err == nil || state.current != current || state.cfg.Audit {
+		t.Fatal("legacy permission enabled original snapshots or replaced the guard")
+	}
+	permit(`"audit":true,"original":true`)
 	invoke(t, pluginabi.MethodPluginReconfigure, audit, &reg)
 	if state.current == current || !state.cfg.Audit {
 		t.Fatal("audit reconfiguration failed")

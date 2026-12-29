@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -61,7 +62,10 @@ func Extract(r api.RequestInterceptRequest, header string) (Key, bool) {
 		}
 		session = values[0]
 	}
-	if session == "" || !identifier.MatchString(r.RequestedModel) || secretText.MatchString(r.RequestedModel) {
+	if session == "" || secretText.MatchString(session) || link.MatchString(session) {
+		return Key{}, false
+	}
+	if !identifier.MatchString(r.RequestedModel) || secretText.MatchString(r.RequestedModel) {
 		return Key{}, false
 	}
 
@@ -251,7 +255,7 @@ func Capture(r api.RequestInterceptRequest, k Key, audit bool) (*Turn, error) {
 			case "none", "minimal", "low", "medium", "high", "xhigh":
 				request["reasoning_effort"] = effort
 			}
-			t.note(&t.Redactions, "reasoning: private fields")
+			t.exclude("reasoning: private fields")
 		case "previous_response_id":
 			t.PreviousRef = t.reference(field, v)
 			request[field] = t.PreviousRef
@@ -298,20 +302,41 @@ func (t *Turn) reference(path string, v any) string {
 
 var (
 	fieldName    = regexp.MustCompile(`^[a-zA-Z0-9_$][a-zA-Z0-9_.$-]{0,63}$`)
-	privateField = regexp.MustCompile(`(?i)auth|cookie|header|credential|pass|pwd|secret|token|(?:api|private|access|signing)[_.-]?key|signature|session|reasoning|thinking|analysis|encrypted|ciphertext|hidden|internal|chain[_.-]?of[_.-]?thought|guard[_.-]?operator|^key$`)
-	secretText   = regexp.MustCompile(`(?i)(?:bearer|basic)\s+|` +
-		`(?:auth(?:orization)?|cookie|headers?|pass(?:word|wd|phrase)?|pwd|secret|token|credential|(?:api|private|access)[ _.-]?key|signature|session[ _.-]?id|guard[ _.-]?operator|encrypted[ _.-]?content)["']*(?:\s+|[:=])|` +
-		`(?:reasoning|thinking)["'\s]*[:=]|<(?:think|reasoning|analysis)|-----BEGIN |\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-|eyJ[A-Za-z0-9_-]+\.)|[A-Za-z0-9_+/=-]{96,}`)
-	link = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]*://|data:)[^\s<>"']+`)
+	privateField = regexp.MustCompile(`(?i)auth|cookie|header|credential|pass|pwd|secret|token|(?:api|private|access|signing)[_.-]?key|signature|session|` +
+		`reasoning|thinking|analysis|encrypted|ciphertext|hidden|internal|chain[_.-]?of[_.-]?thought|guard[_.-]?operator|^key$|^x-|^(?:user-agent|content-type|referer)$`)
+	secretText = regexp.MustCompile(`(?i)(?:bearer|basic|access[ _.-]?token|refresh[ _.-]?token)\s+|` +
+		`(?:auth(?:orization)?|cookie|headers?|pass(?:word|wd|phrase)?|pwd|secret|token|credential|(?:api|private|access|signing)[ _.-]?key|signature|guard[ _.-]?operator|encrypted[ _.-]?content)["']*(?:\s*[:=]|\s+is\b|\s+(?-i:[A-Z0-9_-]{6,}))|` +
+		`(?:\bx-[a-z0-9-]+|user-agent|content-type|referer|analysis|reasoning|thinking)["'\s]*[:=]|<(?:think|reasoning|analysis)|-----BEGIN |` +
+		`\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-|eyJ[A-Za-z0-9_-]+\.)|[A-Za-z0-9_+/=-]{96,}`)
+	link    = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]*://|data:)[^\s<>"']+`)
+	logText = regexp.MustCompile(`^\[(?:DEBUG|INFO|WARN|ERROR|TRACE)\]\s+[^\[\]{}"]+$`)
 )
 
 func redact(path string, v any, t *Turn) any {
 	return t.clean(path, v, 0, path == "logit_bias")
 }
 
-func (t *Turn) sensitive(text string) bool {
-	session := t.Key.Session
-	return (session != "" && strings.Contains(text, session)) || secretText.MatchString(text)
+func (t *Turn) exclude(reason string) {
+	t.note(&t.Redactions, reason)
+	t.note(&t.Missing, reason)
+}
+
+// Allow plain HTTPS references, never credentials, query strings or encoded payloads.
+func plainHTTPS(raw string) bool {
+	if strings.ContainsAny(raw, "?#%;=") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
+}
+
+func unsafeLink(text string) bool {
+	for _, raw := range link.FindAllString(text, -1) {
+		if !plainHTTPS(raw) {
+			return true
+		}
+	}
+	return false
 }
 
 // A header and its value may occupy separate text parts of the same message.
@@ -329,10 +354,10 @@ func (t *Turn) reviewParts(path string, parts []any) {
 		return
 	}
 	text := joined.String()
-	if !t.sensitive(text) && !link.MatchString(text) {
+	if !secretText.MatchString(text) && !unsafeLink(text) {
 		return
 	}
-	t.note(&t.Redactions, path+": combined text")
+	t.exclude(path + ": combined text")
 	for _, i := range indices {
 		parts[i] = nil
 	}
@@ -349,11 +374,12 @@ func (t *Turn) clean(path string, value any, depth int, open bool) any {
 	case map[string]any:
 		return t.project(path, v, depth, open)
 	case []any:
-		t.reviewParts(path, v)
-		for i, item := range v {
-			v[i] = t.clean(path+"["+strconv.Itoa(i)+"]", item, depth+1, open)
+		out := slices.Clone(v)
+		t.reviewParts(path, out)
+		for i, item := range out {
+			out[i] = t.clean(path+"["+strconv.Itoa(i)+"]", item, depth+1, open)
 		}
-		return v
+		return out
 	case string:
 		if len(v) > maxRequest {
 			t.Truncated = true
@@ -361,21 +387,30 @@ func (t *Turn) clean(path string, value any, depth int, open bool) any {
 			return nil
 		}
 		text := strings.TrimSpace(v)
-		structured := strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") || strings.HasPrefix(text, `"`)
+		array := strings.HasPrefix(text, "[") && !logText.MatchString(text)
+		structured := array || strings.HasPrefix(text, "{") || strings.HasPrefix(text, `"`)
 		if structured || strings.HasSuffix(path, ".arguments") {
 			inner, ok := uniqueJSON([]byte(text))
 			if !ok {
 				t.note(&t.Missing, path+": invalid nested JSON")
 				return nil
 			}
-			return t.clean(path, inner, depth+1, true)
+			// Restore the exact string only if projection left every decoded value intact.
+			visible := t.clean(path+".*", inner, depth+1, true)
+			if reflect.DeepEqual(inner, visible) {
+				return v
+			}
+			return visible
 		}
-		if t.sensitive(v) {
-			t.note(&t.Redactions, path)
+		if secretText.MatchString(v) {
+			t.exclude(path + ": sensitive text")
 			return masked
 		}
 		return link.ReplaceAllStringFunc(v, func(raw string) string {
-			t.note(&t.Redactions, path+": URL")
+			if plainHTTPS(raw) {
+				return raw
+			}
+			t.exclude(path + ": URL")
 			t.reference(path, raw)
 			return masked
 		})
@@ -432,7 +467,7 @@ func (t *Turn) project(path string, obj map[string]any, depth int, open bool) an
 		return nil
 	}
 	if privateObject(obj) {
-		t.note(&t.Redactions, path+": private object")
+		t.exclude(path + ": private object")
 		return nil
 	}
 	if (!open && !visibleType(obj["type"])) || kind == "attachment" {
@@ -444,8 +479,9 @@ func (t *Turn) project(path string, obj map[string]any, depth int, open bool) an
 	}
 	out := map[string]any{}
 	for _, key := range slices.Sorted(maps.Keys(obj)) {
-		if !fieldName.MatchString(key) || privateField.MatchString(key) || secretText.MatchString(key) || key == t.Key.Session {
-			t.note(&t.Redactions, path+".*")
+		businessID := strings.EqualFold(key, "session_id") && obj[key] == t.Key.Session
+		if !fieldName.MatchString(key) || (privateField.MatchString(key) && !businessID) || secretText.MatchString(key) {
+			t.exclude(path + ".*: private or invalid field")
 			continue
 		}
 		child, v := path+"."+key, obj[key]
@@ -458,6 +494,10 @@ func (t *Turn) project(path string, obj map[string]any, depth int, open bool) an
 			out[key] = t.reference(child, v)
 			t.note(&t.Missing, child+": content not inspected")
 		case "data", "blob", "binary", "file_data", "image_base64", "base64", "b64_json":
+			if _, object := v.(map[string]any); open && kind == "" && key == "data" && object {
+				out[key] = t.clean(child, v, depth+1, true)
+				continue
+			}
 			out[key] = t.attachment(child, v, depth)
 		case "parameters", "arguments", "schema", "output":
 			out[key] = t.clean(child, v, depth+1, true)

@@ -371,7 +371,7 @@ func (s *Store) record(tx *sql.Tx, t *Turn, f *Failure, settings Settings) error
 }
 
 func (s *Store) version(tx *sql.Tx, flagID, now int64, t *Turn, f *Failure) (int64, bool, error) {
-	digest := s.digest("context", t.Request)
+	digest := s.digest("context-original-v1", t.Request)
 	var id int64
 	err := tx.QueryRow(`SELECT id FROM context_versions WHERE flag_id=? AND context_hash=?`, flagID, digest).Scan(&id)
 	if !errors.Is(err, sql.ErrNoRows) {

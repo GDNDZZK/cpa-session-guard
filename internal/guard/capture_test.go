@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -60,20 +62,22 @@ func TestExtract(t *testing.T) {
 	}
 
 	for name, change := range map[string]func(*api.RequestInterceptRequest){
-		"metadata":  func(r *api.RequestInterceptRequest) { r.Metadata = nil },
-		"suffix":    func(r *api.RequestInterceptRequest) { r.Metadata["request_path"] = responsesPath + "/compact" },
-		"mismatch":  func(r *api.RequestInterceptRequest) { r.SourceFormat = "openai" },
-		"after":     func(r *api.RequestInterceptRequest) { r.ToFormat = "codex" },
-		"ws":        func(r *api.RequestInterceptRequest) { r.Metadata["execution_session_id"] = "ws" },
-		"callback":  func(r *api.RequestInterceptRequest) { r.Metadata["source"] = "plugin_host_model_callback" },
-		"upgrade":   func(r *api.RequestInterceptRequest) { r.Headers.Set("Upgrade", "websocket") },
-		"missing":   func(r *api.RequestInterceptRequest) { r.Headers = nil },
-		"duplicate": func(r *api.RequestInterceptRequest) { r.Headers.Add(header, "tenant-1") },
-		"case":      func(r *api.RequestInterceptRequest) { r.Headers["session_id"] = []string{"tenant-1"} },
-		"joined":    func(r *api.RequestInterceptRequest) { r.Headers.Set(header, "a,b") },
-		"space":     func(r *api.RequestInterceptRequest) { r.Headers.Set(header, " a") },
-		"model":     func(r *api.RequestInterceptRequest) { r.RequestedModel = "" },
-		"secret":    func(r *api.RequestInterceptRequest) { r.RequestedModel = "sk-SENTINEL" },
+		"metadata":           func(r *api.RequestInterceptRequest) { r.Metadata = nil },
+		"suffix":             func(r *api.RequestInterceptRequest) { r.Metadata["request_path"] = responsesPath + "/compact" },
+		"mismatch":           func(r *api.RequestInterceptRequest) { r.SourceFormat = "openai" },
+		"after":              func(r *api.RequestInterceptRequest) { r.ToFormat = "codex" },
+		"ws":                 func(r *api.RequestInterceptRequest) { r.Metadata["execution_session_id"] = "ws" },
+		"callback":           func(r *api.RequestInterceptRequest) { r.Metadata["source"] = "plugin_host_model_callback" },
+		"upgrade":            func(r *api.RequestInterceptRequest) { r.Headers.Set("Upgrade", "websocket") },
+		"missing":            func(r *api.RequestInterceptRequest) { r.Headers = nil },
+		"duplicate":          func(r *api.RequestInterceptRequest) { r.Headers.Add(header, "tenant-1") },
+		"case":               func(r *api.RequestInterceptRequest) { r.Headers["session_id"] = []string{"tenant-1"} },
+		"joined":             func(r *api.RequestInterceptRequest) { r.Headers.Set(header, "a,b") },
+		"space":              func(r *api.RequestInterceptRequest) { r.Headers.Set(header, " a") },
+		"model":              func(r *api.RequestInterceptRequest) { r.RequestedModel = "" },
+		"session credential": func(r *api.RequestInterceptRequest) { r.Headers.Set(header, "sk-SENTINEL") },
+		"session jwt":        func(r *api.RequestInterceptRequest) { r.Headers.Set(header, "eyJabc.xyz.sig") },
+		"secret":             func(r *api.RequestInterceptRequest) { r.RequestedModel = "sk-SENTINEL" },
 	} {
 		r := captureInput(body)
 		change(&r)
@@ -163,12 +167,11 @@ func TestCapture(t *testing.T) {
 	if err := json.Unmarshal(turn.Output, &output); err != nil || len(output) != 5 || output[2].Text != "visible output" || output[0].At != "2026-01-02T02:04:05Z" || output[4].Type != "response.failed" {
 		t.Fatal("invalid public event sequence")
 	}
-	turn.Key = Key{} // Temporary session input is never part of the snapshot.
 	stored, err := json.Marshal(turn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"SENTINEL", "tenant-1", "example.invalid", "encrypted_content", "reasoning_content", "access_token", "timestamp"} {
+	for _, forbidden := range []string{"SENTINEL", "example.invalid", "encrypted_content", "reasoning_content", "access_token", "timestamp"} {
 		if bytes.Contains(stored, []byte(forbidden)) {
 			t.Errorf("retained %s", forbidden)
 		}
@@ -196,6 +199,60 @@ func TestCapture(t *testing.T) {
 		}
 		return got
 	}
+	t.Run("original", func(t *testing.T) {
+		const body = `{
+			"instructions":"  Sys\r\n界  ",
+			"input":[
+				{"role":"system","content":[{"type":"input_text","text":"\tA\n"},{"type":"input_text","text":" b "}]},
+				{"role":"developer","content":" Case\n\n"},
+				{"role":"user","content":" session_id=tenant-1 "},
+				{"role":"assistant","content":"\"quoted\""},
+				{"type":"function_call","name":"lookup","arguments":" \n{ \"z\": [1.00, 2], \"a\": \"\\u0041\", \"session_id\": \"tenant-1\" }\t"},
+				{"type":"function_call","name":"lookup","arguments":"\"literal\""},
+				{"type":"function_call_output","output":" {\"data\":{\"count\":2}} "},
+				{"type":"function_call_output","output":" [ { \"result\": \" First \", \"n\":9007199254740993 }, null ]\n"}
+			],
+			"tools":[{"type":"function","name":"lookup","description":" Look UP\n", "parameters":{"type":"object","properties":{"data":{"type":"string"}}}}]
+		}`
+		turn := canonical(body)
+		want, ok := uniqueObject([]byte(body))
+		if !ok {
+			t.Fatal("invalid fixture")
+		}
+		want["model"], want["stream"] = turn.Key.Model, false
+		got, ok := uniqueObject(turn.Request)
+		if !ok || !reflect.DeepEqual(got, want) || len(turn.Missing) != 0 || len(turn.Redactions) != 0 {
+			t.Fatalf("visible fields changed: %s, missing %v", turn.Request, turn.Missing)
+		}
+
+		turn.Append([]byte(`{"type":"response.output_text.done","text":"\t{ \"text\": \"tenant-1\" }\r\n"}`), at)
+		var events []struct{ Text string }
+		if err := json.Unmarshal(turn.Output, &events); err != nil || len(events) != 1 || events[0].Text != "\t{ \"text\": \"tenant-1\" }\r\n" {
+			t.Fatal("complete public JSON text changed")
+		}
+	})
+	t.Run("business_text", func(t *testing.T) {
+		for _, text := range []string{
+			"[INFO] 操作完成",
+			"Explain token usage and password policy",
+			"See https://docs.example.org/path/basic.html for details.",
+		} {
+			turn := canonical(`{"instructions":"x","input":"` + text + `"}`)
+			if !bytes.Contains(turn.Request, []byte(text)) || len(turn.Missing) != 0 {
+				t.Errorf("removed ordinary text: %s", text)
+			}
+		}
+	})
+	t.Run("project_nested_arrays", func(t *testing.T) {
+		turn := canonical(`{"instructions":"x","input":[{"type":"function_call_output",
+			"output":"{\"rows\":[{\"ok\":true,\"headers\":{\"X-Trace\":\"SENTINEL\"}},{\"type\":\"reasoning\",\"text\":\"SENTINEL\"}]}"}]}`)
+		if bytes.Contains(turn.Request, []byte("SENTINEL")) || !bytes.Contains(turn.Request, []byte(`"rows":[{"ok":true},null]`)) {
+			t.Fatal("unsafe array restored or public siblings lost")
+		}
+		if len(turn.Missing) == 0 {
+			t.Fatal("nested exclusions not reported")
+		}
+	})
 	t.Run("private_channels", func(t *testing.T) {
 		root := canonical(`{"channel":"analysis","instructions":"PRIVATE_MARKER"}`)
 		input := canonical(`{"instructions":"x","input":[{"type":"function_call_output","output":"{\"channel\":\"analysis\",\"content\":\"PRIVATE_MARKER\"}"}]}`)
@@ -219,15 +276,29 @@ func TestCapture(t *testing.T) {
 			`{"key":"Authorization","value":"SENTINEL"}`,
 			`{"Name":"Cookie","Value":"SENTINEL"}`,
 			`{"type":"attachment","blob":"SENTINEL"}`,
+			`{"data":{"api_key":"SENTINEL"}}`,
+			`{"data":"SENTINEL"}`,
+			`{"message":"[INFO] Authorization: SENTINEL"}`,
+			`{"message":"[INFO] {\"password\":\"SENTINEL"}`,
 			`{"message":"API key is SENTINEL"}`,
 			`{"message":"access_token SENTINEL"}`,
 			`{"message":"private key: SENTINEL"}`,
 			`{"message":"<analysis>SENTINEL</analysis>"}`,
 			`{"x_guard_operator":"SENTINEL"}`,
+			`{"message":"X-Trace: SENTINEL"}`,
+			`{"message":"analysis: SENTINEL"}`,
+			`{"message":"signing_key=SENTINEL"}`,
+			`{"message":"https://example.invalid/path?item=SENTINEL"}`,
+			`{"message":"https://example.invalid/path#SENTINEL"}`,
+			`{"message":"https://user:SENTINEL@example.invalid/path"}`,
+			`{"message":"https://example.invalid/%73k-SENTINEL"}`,
+			`{"message":"http://example.invalid/SENTINEL"}`,
+			`{"message":"password is SENTINEL"}`,
+			`{"message":"session_token=SENTINEL"}`,
 		} {
 			turn := canonical(`{"instructions":"x","input":[{"type":"function_call_output","output":` + value + `}]}`)
-			if bytes.Contains(turn.Request, []byte("SENTINEL")) {
-				t.Errorf("retained sensitive value: %s", value)
+			if bytes.Contains(turn.Request, []byte("SENTINEL")) || len(turn.Missing) == 0 {
+				t.Errorf("sensitive value retained or not reported: %s", value)
 			}
 		}
 	})
@@ -246,7 +317,13 @@ func TestCapture(t *testing.T) {
 			t.Fatal(err)
 		}
 		turn.Append([]byte(`{"type":"response.output_text.done","text":"id=room-01"}`), at)
-		for _, marker := range []string{"PAIR_MARKER", "PART_MARKER", "room-01"} {
+		if !bytes.Contains(turn.Request, []byte("ref: room-01")) || !bytes.Contains(turn.Output, []byte("id=room-01")) {
+			t.Error("business session removed from visible text")
+		}
+		if !slices.Contains(turn.Missing, "input[1].content: combined text") {
+			t.Error("split exclusion missing from manifest")
+		}
+		for _, marker := range []string{"PAIR_MARKER", "PART_MARKER"} {
 			if bytes.Contains(turn.Request, []byte(marker)) {
 				t.Errorf("retained %s in request", marker)
 			}

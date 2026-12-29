@@ -44,6 +44,8 @@ func (s *Store) aad(id int64, requestID string) []byte {
 
 type snapshot struct {
 	RequestID           string          `json:"request_id"`
+	BusinessSessionID   string          `json:"business_session_id"`
+	CaptureMode         string          `json:"capture_mode"`
 	Endpoint            string          `json:"endpoint"`
 	Stream              bool            `json:"stream"`
 	Request             json.RawMessage `json:"request"`
@@ -72,6 +74,7 @@ func manifestList(values []string) []string {
 func (s *Store) seal(t *Turn, f *Failure, versionID int64) (nonce, ciphertext []byte, err error) {
 	plain, err := json.Marshal(snapshot{
 		RequestID: t.ID, Endpoint: t.Endpoint, Stream: t.Stream, Request: t.Request,
+		BusinessSessionID: t.Key.Session, CaptureMode: "original",
 		CompleteForReceived: !incomplete(t), Truncated: t.Truncated,
 		MissingFields: manifestList(t.Missing), ExternalRefs: manifestList(t.Refs), PreviousRef: t.PreviousRef,
 		Redactions: manifestList(t.Redactions), Output: t.Output, Failure: f, LocalNotSent: f == nil,

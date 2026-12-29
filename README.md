@@ -27,8 +27,10 @@
 
 从 [Releases](https://github.com/GDNDZZK/cpa-session-guard/releases) 下载同一标签的三个压缩包和 `SHA256SUMS`，执行 `sha256sum -c SHA256SUMS`，解压匹配 CPU 的 Linux 包。`v0.1.0-alpha.1` 只有源码，不能安装。
 
-1. 备份配置和已有插件。准备持久化目录。默认根目录为 `/CLIProxyAPI/plugins/.session-guard`，可通过宿主进程环境变量 `CPA_SESSION_GUARD_ROOT` 指定绝对路径。先确认宿主运行用户及路径映射。
-2. 在服务尚未启用该插件时，以 CPA 的运行用户**仅初始化一次**。以下示例在 Linux 上使用 Python 3，不输出密钥。请在私有工作目录执行，将 `operator.token` 转移至安全的密码管理器，不要放进插件目录。
+**升级前先关闭插件配置的 `audit` 并确认生效。** 旧版 `operators.json` 的 `audit: true` 不授权采集原文。缺少任一许可时，开启采集会导致新实例初始化失败；重配置失败时旧实例可能仍在服务。升级前复核所有 `view` 人员。
+
+1. 备份配置、插件和已有数据。为本插件准备专用持久卷，不与其他插件共用。以下示例中，`GUARD_ROOT_HOST` 和 `GUARD_KEYS_HOST` 是宿主机上两个互不嵌套的绝对路径，分别存放数据根目录和密钥目录。容器内以 `CPA_SESSION_GUARD_ROOT` 指定根目录。
+2. **仅全新安装**：停用插件，在私有工作目录设置并导出上述两个宿主机变量，以映射到 CPA 进程 UID 的用户运行一次（Linux、Python 3.9+，父目录须已存在）。将 `operator.token` 转移至密码管理器，不要放入挂载目录。已有实例应在停用后迁移原 `data` 和匹配的 `keys`，跳过初始化。
 
 ```sh
 python3 - <<'PY'
@@ -36,9 +38,13 @@ import hashlib, json, os, secrets
 from pathlib import Path
 
 os.umask(0o077)
-root = Path(os.environ.get('CPA_SESSION_GUARD_ROOT', '/CLIProxyAPI/plugins/.session-guard'))
+root = Path(os.environ['GUARD_ROOT_HOST'])
+keys = Path(os.environ['GUARD_KEYS_HOST'])
+if not root.is_absolute() or not keys.is_absolute() or root.is_relative_to(keys) or keys.is_relative_to(root):
+    raise SystemExit('Use separate absolute paths')
 root.mkdir(mode=0o700)
-keys, data = root / 'keys', root / 'data'
+(root / 'keys').mkdir(mode=0o700)  # 仅作只读挂载点
+data = root / 'data'
 keys.mkdir(mode=0o700)
 data.mkdir(mode=0o700)
 for name in ('index.key', 'audit.key'):
@@ -49,14 +55,24 @@ with Path('operator.token').open('x') as f:
     f.write(token + '\n')
 operator = dict(id='owner', sha256=hashlib.sha256(token.encode()).hexdigest(), view=True, admin=True)
 with (keys / 'operators.json').open('x') as f:
-    json.dump(dict(audit=False, operators=[operator]), f)
+    json.dump(dict(audit=False, original=False, operators=[operator]), f)
 (data / 'initialize').touch(mode=0o600, exist_ok=False)
 PY
 ```
 
-目录 `0700`、文件 `0600`，归 CPA 进程用户所有。`data/initialize` 是首次建库的许可，成功后自动删除。**不要在丢库后重建许可或重新生成密钥。** 将 `data` 和 `keys` 分开备份，优先单独只读挂载 `keys`。同权限宿主和其他原生插件均在信任边界内。
+3. 将以下 Compose 片段合并到 CPA 服务，保留现有环境变量和挂载。若缺少挂载，先在维护窗口重建容器并核对路径、权限和持久性，再启用插件。未设置 `CPA_SESSION_GUARD_ROOT` 时程序仍默认使用 `/CLIProxyAPI/plugins/.session-guard`；不要用插件目录或容器临时层代替独立卷。
 
-3. 将下列片段合并到现有配置，不要覆盖其他插件。先设置 `active: false`，将 `.so` 放入 `<plugins.dir>/linux/amd64/` 或 `<plugins.dir>/linux/arm64/`，确认管理端已注册且未熔断。不要同时保留多个未指定版本的副本。
+```yaml
+environment:
+  CPA_SESSION_GUARD_ROOT: /var/lib/cpa-session-guard
+volumes:
+  - ${GUARD_ROOT_HOST:?}:/var/lib/cpa-session-guard:rw
+  - ${GUARD_KEYS_HOST:?}:/var/lib/cpa-session-guard/keys:ro
+```
+
+根目录、私有可写的 `data/` 和独立只读挂载的 `keys/` 均归 CPA 进程用户所有，目录 `0700`、文件 `0600`，不用符号链接。`data/initialize` 仅许可首次建库，成功后自动删除。**丢库后不要重建许可或重新生成密钥。** `data` 和 `keys` 分开备份。宿主和同 UID 的其他原生插件均在信任边界内。
+
+4. 将下列片段合并到现有配置，不要覆盖其他插件。先设置 `active: false`，将 `.so` 放入 `<plugins.dir>/linux/amd64/` 或 `<plugins.dir>/linux/arm64/`，确认管理端已注册且未熔断。不要同时保留多个未指定版本的副本。
 
 ```yaml
 plugins:
@@ -70,23 +86,25 @@ plugins:
       audit: false
 ```
 
-4. `Session_id` 仅为示例。确认客户端稳定生成该字段、中间层保留该头且路由是可信单租户后，才设置 `active: true`。可用独立模拟上游验证首次失败、建标、再次请求上游计数不变。不要向真实服务重放失败请求。
-5. 如需正文审计，先确认数据留存范围、操作员和密钥隔离满足要求，再将 `operators.json` 的 `audit` 及插件配置的 `audit` 均设为 `true`，重新加载并验证。只打开配置表单不能获得正文采集许可。
+5. `Session_id` 仅为示例。确认客户端稳定生成该字段、中间层保留该头且路由是可信单租户后，才设置 `active: true`。可用独立模拟上游验证首次失败、建标、再次请求上游计数不变。不要向真实服务重放失败请求。
+6. **原文采集默认关闭。** 仅在确认业务会话 ID 不能用于认证，且已批准采集字段、查看者和保留量后，由运维在 `keys/operators.json` 顶层同时设置 `"audit": true` 和 `"original": true`，再将插件配置的 `audit` 设为 `true`。管理表单不能代替运维许可。
 
-`operators.json` 仅在创建实例时读取。撤销权限或更换操作员时，先停用并确认旧实例不再服务，再修改权限文件并重新启用。撤销采集同时关闭配置里的 `audit`。只重载相同配置不会刷新授权；停止采集不会删除已有快照或撤销已有查看权限。
+`operators.json` 仅在创建实例时读取。变更授权前先停用并确认旧实例退出，修改宿主机权限文件后重建插件实例并验证。只重载相同配置不会刷新授权。撤销采集时同时关闭插件配置的 `audit`；停止采集不会删除历史或撤销 `view` 权限。
 
-**回滚**：先将该插件 `enabled` 设为 `false`，验证停用，再移出动态库，恢复原配置。保留数据库、WAL 和独立密钥。不要用旧备份覆盖新增流水。在线备份请用 SQLite 一致性备份，不要只复制主库文件。
+**回滚**：先将该插件 `enabled` 设为 `false`，验证停用，再移出动态库。旧版不识别 `original`，回退前须关闭采集、移除该字段并重新审查 `view` 权限；旧界面可能将已有原文误标为脱敏快照。保留数据库、WAL 和独立密钥。不要用旧备份覆盖新增流水。在线备份请用 SQLite 一致性备份，不要只复制主库文件。
 
 ## 管理与审计
 
 在 CPA 插件页打开 **Session Guard**。公开资源只有静态页面。请通过可信 HTTPS 或本机隧道使用，手动输入 CPA 管理凭据和独立操作员令牌。`operators.json` 存放令牌的 SHA-256（对 64 位小写十六进制字符串计算，不含换行），按操作员分别授权 `view` 查看正文和 `admin` 修改设置。不要把凭据写进 URL、日志或浏览器存储。
 
-- 列表只查元数据，可按会话、请求、模型、错误码、动作和时间筛选。点击版本才解密，访问需留痕；宿主鉴权阶段被拒的请求不会到达插件。
-- 开启审计后按可见字段构造脱敏快照，不主动收集认证头、凭据或隐藏推理。不下载外部引用。不可处理的附件、缺失或截断内容以清单说明。脱敏不能保证识别自由文本中的所有秘密，宿主与网关的日志策略也独立于插件。
-- 流式输出仅收集可安全处理的完整公开文本与事件元数据，不保存未经脱敏的零散增量。快照反映插件实际收到的可见内容，不等于完整对话历史。
-- **宿主日志不受插件加密保护。** 在 CPA v8.1.39 的隔离测试中，即使 `request-log: false`，非 commercial 模式的 4xx 错误文件仍可能含请求正文和会话头。部署前单独评估宿主和网关的日志权限、保留策略。
+- 流水列表只返回元数据，会话仅显示掩码。可按会话 ID 精确查询，也可按请求、模型、错误码、动作和时间筛选。仅 `view` 可查看快照；`admin` 不附带查看权。插件记录查看成功及拒绝，留痕提交失败不返回正文。宿主鉴权拒绝的请求不会到达插件。
+- 新详情标为业务原文快照（`capture_mode: original`），包含非认证业务会话 ID（`business_session_id`）。旧版脱敏快照仍可查看，不回填原文或会话 ID。原文指插件实际收到并通过检查的字段值，不是 HTTP 原包或完整历史。
+- 仅为建标、重复拒绝和本地命中保存快照。可采集 system、developer、instructions、用户与助手消息、工具定义、调用和结果，保留可见文本的顺序和空白。未命中请求在限额内暂存，未确认策略失败则不入库。
+- 输出仅保留可处理的完整公开内容和事件元数据。可解析的完成回调或 SSE 策略错误可含公开的 `type`、`message`、`param`，不保存原始错误串。只有零散增量或未见输出时标缺；本地命中标记 `local_not_sent`。
+- 不收集整组 HTTP 头，不外取附件或链接；排除认证数据、密钥、私有推理、可疑文本、不透明附件和不可信链接。请核对 `missing_fields` 和 `truncated`。自由文本检查可能漏掉秘密，也可能误排业务字段。
+- **宿主日志不受插件加密保护。** 在 CPA v8.1.39 的隔离测试中，即使 `request-log: false`，非 commercial 模式的 4xx 错误文件仍可能含请求正文和会话头。即使启用 commercial 模式，宿主控制台仍可能输出上游错误消息。部署前应单独评估宿主和网关的日志权限、保留策略。
 - SQLite 持久化标记、版本索引、事件和设置。会话索引和上下文指纹采用 HMAC-SHA-256；正文采用独立密钥 AES-256-GCM 加密。上下文指纹只用于去重，不参与拦截判定。
-- 同一标记下每个不同的脱敏请求只保存一版。重复版本仅追加事件、更新计数，不刷新创建时间。快照全库默认上限 **1000**，按创建顺序清理最旧版本。下调上限须预览并确认。清理只删除快照，不删除标记、版本索引或流水，不因重试重建旧版。
+- 同一标记按规范化请求去重：A/B/A 只建两版，重复仅追加流水、更新计数，不覆盖首次错误或刷新创建时间。原文与旧版分开计版，升级后可能提前触发清理。全库默认上限 **1000** 份，按创建顺序清理最旧快照。下调上限须预览并确认。清理不删除标记、版本索引或流水，不因重试重建已清理的版本。
 - 上限限制份数而非磁盘字节。标记和流水会持续增长，需监控磁盘。事务或存储错误可令运行中的插件对受保护请求返回 503；宿主跳过插件时不能保证阻断。
 
 ## 构建与发行

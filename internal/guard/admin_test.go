@@ -35,7 +35,7 @@ func adminConfig(t *testing.T) Config {
 			t.Fatal(err)
 		}
 	}
-	operators := fmt.Sprintf(`{"audit":true,"operators":[
+	operators := fmt.Sprintf(`{"audit":true,"original":true,"operators":[
 		{"id":"reader","sha256":"%x","view":true},
 		{"id":"manager","sha256":"%x","admin":true}]}`,
 		sha256.Sum256([]byte(adminToken("reader"))), sha256.Sum256([]byte(adminToken("manager"))))
@@ -150,7 +150,7 @@ func TestAdmin(t *testing.T) {
 		if len(result.Events) != 1 || result.Events[0].RequestID != expected || !result.View || result.Admin || !result.Audit {
 			t.Fatal("wrong metadata or permissions")
 		}
-		if bytes.Contains(body, []byte("private-")) || (result.Next != "") != (expected == "two") {
+		if result.Events[0].SessionMask == "" || bytes.Contains(body, []byte("private-")) || (result.Next != "") != (expected == "two") {
 			t.Fatal("metadata leak or bad cursor")
 		}
 		versionID, q.Cursor = result.Events[0].VersionID, result.Next
@@ -161,8 +161,18 @@ func TestAdmin(t *testing.T) {
 	postAdmin(t, g, "unknown", view, http.StatusForbidden)
 	postAdmin(t, g, "reader", adminRequest{Op: "read"}, http.StatusForbidden)
 	body := postAdmin(t, g, "reader", view, http.StatusOK)
-	if !bytes.Contains(body, []byte("private-body-one")) || bytes.Contains(body, []byte("private-session")) {
-		t.Fatal("wrong snapshot")
+	var detail struct {
+		CaptureMode       string `json:"capture_mode"`
+		BusinessSessionID string `json:"business_session_id"`
+		Request           struct {
+			Input string `json:"input"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(body, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.CaptureMode != "original" || detail.BusinessSessionID != "private-session" || detail.Request.Input != "private-body-one" {
+		t.Fatal("wrong original snapshot")
 	}
 	db := g.backend.(*Store).db
 	var count int
@@ -241,6 +251,7 @@ func TestLoadActors(t *testing.T) {
 	for _, bad := range []string{
 		`{"operators":[]}`, `{"audit":false,"audit":true,"operators":[` + op + `]}`,
 		`{"Audit":true,"operators":[` + op + `]}`, `{"operators":[` + op + `,` + op + `]}`,
+		`{"original":"true","operators":[` + op + `]}`, `{"original":false,"original":true,"operators":[` + op + `]}`,
 		`{"operators":[{"id":"alice","sha256":"short"}]}`,
 	} {
 		write(bad)
@@ -248,10 +259,18 @@ func TestLoadActors(t *testing.T) {
 			t.Fatal("accepted invalid operators file")
 		}
 	}
-	write(`{"operators":[` + op + `]}`)
-	if _, err := New(cfg); !errors.Is(err, ErrDenied) {
-		t.Fatalf("missing audit permission: %v", err)
+	for _, permissions := range []string{"", `"original":true,`, `"audit":true,"original":false,`, `"audit":true,`} {
+		write(`{` + permissions + `"operators":[` + op + `]}`)
+		if _, err := New(cfg); !errors.Is(err, ErrDenied) {
+			t.Fatalf("audit without both permissions (%s): %v", permissions, err)
+		}
 	}
+
+	cfg.Audit = false
+	g := openAdmin(t, cfg)
+	recordAdminTurn(t, g, "disabled")
+	storeCount(t, g.backend.(*Store), "SELECT count(*) FROM audit_snapshots", 0)
+
 	if err := os.Chmod(path, 0644); err != nil {
 		t.Fatal(err)
 	}

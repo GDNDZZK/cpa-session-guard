@@ -92,7 +92,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:60vh; overflow:au
 </main>
 <dialog id="detail" aria-labelledby="version">
   <header><h2 id="version"></h2><button id="closeDetail">关闭并清除</button></header>
-  <p>仅展示此版本首次采集的脱敏快照，不代表完整历史。请核对缺失与截断标记。</p>
+  <p>仅展示该版本首次采集的可见字段，不代表完整历史。原文快照含业务会话 ID。请核对缺失清单（missing_fields）和截断标记（truncated）。</p>
   <pre id="snapshot" tabindex="0"></pre>
 </dialog>
 <dialog id="editor" aria-labelledby="settingsTitle">
@@ -279,7 +279,7 @@ async function loadPage(cursor) {
   $('events').closest('.table').scrollTop = 0;
   $('empty').hidden = rows.length !== 0;
   $('settings').hidden = !page.admin;
-  $('audit').textContent = page.audit ? '正文采集已开启' : '正文采集已关闭 · 新请求不采集';
+  $('audit').textContent = page.audit ? '业务原文采集已开启' : '原文采集已关闭 · 历史权限不变';
   $('summary').textContent = `第 ${cursors.length} 页 · ${rows.length} 条`;
   $('prev').disabled = cursors.length < 2;
   $('next').disabled = !next;
@@ -288,7 +288,8 @@ async function loadPage(cursor) {
 async function openVersion(id) {
   closeDetail();
   const text = await call('view', {version_id:id});
-  $('version').textContent = `脱敏快照 · V${id}`;
+  const label = JSON.parse(text).capture_mode === 'original' ? '业务原文快照' : '旧版脱敏快照';
+  $('version').textContent = `${label} · V${id}`;
   $('snapshot').textContent = text;
   $('detail').showModal();
 }
