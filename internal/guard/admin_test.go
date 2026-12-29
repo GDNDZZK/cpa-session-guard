@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -89,12 +91,31 @@ func TestAdminRoutes(t *testing.T) {
 	if !bytes.Contains(public, []byte(`id="management"`)) || bytes.Contains(bytes.ToLower(public), []byte("operator")) {
 		t.Fatal("unexpected login fields or headers")
 	}
+	remember := regexp.MustCompile(`(?i)<input\b[^>]*\sid="remember"[^>]*>`).Find(public)
+	if !regexp.MustCompile(`(?i)\stype="checkbox"`).Match(remember) {
+		t.Fatal("missing remember checkbox")
+	}
+	if regexp.MustCompile(`(?i)\schecked\b`).Match(remember) {
+		t.Fatal("remember must be unchecked by default")
+	}
+	if !regexp.MustCompile(`(?i)<button\b[^>]*\sid="forget"[^>]*>`).Match(public) {
+		t.Fatal("missing forget button")
+	}
+
 	_, script, opened := bytes.Cut(public, []byte("<script>"))
 	script, _, closed := bytes.Cut(script, []byte("</script>"))
+	if !opened || !closed || len(regexp.MustCompile(`(?i)<script\b`).FindAll(public, -1)) != 1 {
+		t.Fatal("expected one embedded script")
+	}
 	digest := sha256.Sum256(script)
-	csp := off.Handle(page).Headers.Get("Content-Security-Policy")
-	if !opened || !closed || !strings.Contains(csp, "script-src 'sha256-"+base64.StdEncoding.EncodeToString(digest[:])+"'") {
-		t.Fatal("page CSP does not authorize the embedded script")
+	csp := strings.Split(off.Handle(page).Headers.Get("Content-Security-Policy"), "; ")
+	for _, directive := range []string{
+		"script-src 'sha256-" + base64.StdEncoding.EncodeToString(digest[:]) + "'",
+		"frame-ancestors 'self'", "connect-src 'self'", "form-action 'none'",
+	} {
+		if !slices.Contains(csp, directive) {
+			t.Fatalf("missing page CSP directive: %s", directive)
+		}
 	}
 
 	g := openAdmin(t, adminConfig(t))

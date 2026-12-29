@@ -26,6 +26,7 @@ section + section, footer { margin-top:18px }
 label { display:grid; gap:5px; min-width:0; font-size:14px; font-weight:550 }
 input, select, textarea, button { font:inherit; border-radius:7px; background:var(--panel); color:var(--ink); border:1px solid var(--line); padding:8px 12px; min-width:0 }
 input, select, textarea { width:100%; font-weight:400 }
+#remember { width:auto; margin:0; accent-color:var(--accent) }
 textarea { resize:vertical }
 button { cursor:pointer; white-space:nowrap; font-weight:600 }
 .primary { background:var(--accent); color:var(--panel); border-color:var(--accent) }
@@ -58,11 +59,16 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:60vh; overflow:au
 <main>
   <section id="login" class="stack">
     <h2>连接管理端</h2>
-    <p>所有 CPA 管理者都能查看历史原文、修改防护设置。密钥仅保留在本页内存中，请使用可信同源 HTTPS 或本地隧道。</p>
+    <p>所有 CPA 管理者都能查看历史原文、修改防护设置。默认仅在本页内存中保留密钥，请使用可信同源 HTTPS 或本地隧道。</p>
     <div id="credentials" class="stack" hidden>
       <label>CPA 管理密钥<input id="management" type="password" autocomplete="off" required></label>
+      <div>
+        <label class="row"><input id="remember" type="checkbox" autocomplete="off" disabled>在此浏览器记住密码并自动登录</label>
+        <small>仅限本人独占、信任整个站点的设备。同源页面可使用已保存的管理密钥。</small>
+      </div>
       <button id="connect" class="primary">连接并查询</button>
     </div>
+    <button id="forget" hidden>清除已记住的密码</button>
     <small>若嵌入页无法连接，请在可信同源的<a href="/v0/resource/plugins/cpa-session-guard/page" target="_blank" rel="noopener noreferrer">独立标签页</a>打开。</small>
   </section>
   <div id="workspace" hidden>
@@ -117,6 +123,127 @@ for (const [key, text] of Object.entries(actions)) $('action').add(new Option(te
 
 let headers, pending, filter, next, preview;
 let cursors = [];
+// knownRev 用于取消记住；只有 activeRev 可因当前请求被拒而失效。
+let channel, knownRev, activeRev;
+
+const loginDB = 'cpa-session-guard-login', loginVersion = 1;
+const storeName = 'login', slotName = 'current', storageTimeout = 3000;
+const channelName = 'cpa-session-guard-logout';
+const cipher = {name:'AES-GCM', length:256}, ivLength = 12, tagLength = 128;
+const clearWarning = '密码可能仍已保存，请清除此站点数据后再关闭。这也会删除 CPA 等同源应用的本地数据。';
+const saveWarning = '已连接，未能记住密码。';
+const changedWarning = '保存记录已变更，未清除新记录。';
+const unauthorized = 401, forbidden = 403, notFound = 404, conflict = 409;
+
+function withSlot(mode, signal, visit) {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const open = indexedDB.open(loginDB, loginVersion);
+    const timer = setTimeout(cancel, storageTimeout);
+    let transaction, result;
+
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      open.onsuccess = () => open.result.close();
+    }
+
+    function fail(error) {
+      finish();
+      reject(error);
+    }
+
+    function cancel() {
+      try {
+        transaction?.abort();
+      } catch (error) {
+        return fail(error);
+      }
+      fail(new Error('login storage cancelled'));
+    }
+
+    function read(event) {
+      const store = event.target.source;
+      try {
+        result = visit(store, event.target.result ?? null);
+      } catch (error) {
+        transaction.abort();
+        fail(error);
+      }
+    }
+
+    signal.addEventListener('abort', cancel);
+    open.onblocked = open.onerror = fail;
+    open.onupgradeneeded = () => open.result.createObjectStore(storeName);
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        transaction = db.transaction(storeName, mode);
+        transaction.onabort = fail;
+        transaction.oncomplete = () => { finish(); resolve(result); };
+        transaction.objectStore(storeName).get(slotName).onsuccess = read;
+      } catch (error) {
+        fail(error);
+      } finally {
+        db.close();
+      }
+    };
+  });
+}
+
+function readSlot(signal) {
+  return withSlot('readonly', signal, (_, current) => current);
+}
+
+function slotRev(slot) {
+  const rev = slot?.rev;
+  return typeof rev === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(rev) ? rev : null;
+}
+
+function replaceSlot(expected, next, signal) {
+  return withSlot('readwrite', signal, (store, current) => {
+    if (expected !== undefined && slotRev(current) !== expected) return false;
+    store.put(next, slotName);
+    return true;
+  });
+}
+
+function parameters(rev, iv) {
+  const context = JSON.stringify([location.origin, plugin, loginVersion, rev]);
+  return {name:cipher.name, iv, tagLength, additionalData:new TextEncoder().encode(context)};
+}
+
+async function seal(secret) {
+  const key = await crypto.subtle.generateKey(cipher, false, ['encrypt','decrypt']);
+  const rev = crypto.randomUUID();
+  const iv = crypto.getRandomValues(new Uint8Array(ivLength));
+  const bytes = new TextEncoder().encode(secret);
+  try {
+    const ciphertext = await crypto.subtle.encrypt(parameters(rev, iv), key, bytes);
+    return {rev, key, iv, ciphertext};
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+async function unseal(slot) {
+  const {key, iv, ciphertext} = slot;
+  const rev = slotRev(slot);
+  const validKey = key instanceof CryptoKey && !key.extractable && key.algorithm.name === cipher.name && key.algorithm.length === cipher.length;
+  const validData = rev && iv instanceof Uint8Array && iv.length === ivLength && ciphertext instanceof ArrayBuffer;
+  if (!validKey || !validData) throw new Error('invalid login record');
+  const usages = key.usages;
+  if (usages.length !== 2 || !usages.includes('encrypt') || !usages.includes('decrypt')) throw new Error('invalid key usages');
+
+  const bytes = new Uint8Array(await crypto.subtle.decrypt(parameters(rev, iv), key, ciphertext));
+  try {
+    const secret = new TextDecoder('utf-8', {fatal:true}).decode(bytes);
+    if (!secret.trim()) throw new Error('empty password');
+    return secret;
+  } finally {
+    bytes.fill(0);
+  }
+}
 
 function notify(text, error = false) {
   $('message').textContent = text;
@@ -140,9 +267,16 @@ function resetFilters() {
   for (const input of $('filters').querySelectorAll('input, select')) input.value = '';
 }
 
+function busy(value) {
+  $('credentials').inert = $('workspace').inert = $('editor').inert = $('settings').disabled = value;
+  if (!value) $('forget').disabled = false;
+}
+
 function clear() {
   pending?.abort();
   pending = headers = filter = next = null;
+  activeRev = undefined;
+  $('remember').checked = false;
   cursors = [];
   closeDetail();
   closeEditor();
@@ -152,7 +286,7 @@ function clear() {
   $('events').replaceChildren();
   $('session').hidden = $('workspace').hidden = true;
   $('login').hidden = false;
-  document.querySelector('main').inert = false;
+  busy(false);
   notify('');
 }
 
@@ -160,21 +294,24 @@ async function run(task) {
   if (pending) return;
   const operation = new AbortController();
   pending = operation;
-  document.querySelector('main').inert = $('editor').inert = $('settings').disabled = true;
+  busy(true);
   notify('处理中…');
   try {
-    const message = await task();
+    const message = await task(operation.signal);
     if (!operation.signal.aborted) notify(message || '');
   } catch (error) {
     if (operation.signal.aborted) return;
+    const rejected = error.status === unauthorized || error.status === forbidden;
+    if (activeRev !== undefined && (rejected || error.damaged)) return logout(activeRev, error.hint);
+
     closeDetail();
     closeEditor();
     if ($('workspace').hidden || error.reconnect) clear();
     notify(error.hint || '请求未完成。请检查连接；若刚才提交了设置，请先重新读取，勿直接重试。', true);
   } finally {
-    if (!pending || pending === operation) {
+    if (pending === operation) {
       pending = null;
-      document.querySelector('main').inert = $('editor').inert = $('settings').disabled = false;
+      busy(false);
     }
   }
 }
@@ -182,27 +319,28 @@ async function run(task) {
 async function request(path, options) {
   const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(30000)]);
   const response = await fetch(path, {...options, signal, mode:'same-origin', credentials:'omit', redirect:'error', cache:'no-store'});
-  const text = await response.text();
+  const status = response.status;
+  const text = response.ok || status === conflict ? await response.text() : '';
   signal.throwIfAborted();
   if (response.ok) return text;
   const hints = {
     400:'请求无效。请检查筛选值、上限和警告文本。',
-    401:'管理鉴权失败，请重新连接。',
-    403:'CPA 拒绝管理请求，请检查访问策略后重新连接。',
-    404:'插件路由不可用，请重新连接。',
-    409:'插件已变更，请重新连接。未自动重试。',
+    [unauthorized]:'管理鉴权失败，请重新连接。',
+    [forbidden]:'CPA 拒绝管理请求，请检查访问策略后重新连接。',
+    [notFound]:'插件路由不可用，请重新连接。',
+    [conflict]:'插件已变更，请重新连接。未自动重试。',
     410:'此快照已清理或不存在，请重新查询。',
     503:'防护未启用或暂不可用。'
   };
-  const status = response.status;
-  if (status === 409 && JSON.parse(text).error === 'conflict') throw {hint:'设置或快照已变化，请重新读取并预览。'};
-  throw {hint:hints[status], reconnect:[401,403,404,409].includes(status)};
+  if (status === conflict && JSON.parse(text).error === 'conflict') throw {status, hint:'设置或快照已变化，请重新读取并预览。'};
+  throw {status, hint:hints[status], reconnect:[unauthorized,forbidden,notFound,conflict].includes(status)};
 }
 
-async function connect() {
-  const authorization = 'Bearer ' + $('management').value;
-  $('management').value = '';
+async function connect(secret, signal) {
+  signal.throwIfAborted();
+  const authorization = 'Bearer ' + secret;
   const result = await request('/v8/management/plugins', {headers:{Authorization:authorization}});
+  signal.throwIfAborted();
   const entry = JSON.parse(result).plugins.find(p => p.id === plugin);
   const ready = entry?.effective_enabled && entry.registered && entry.fused === false;
   const generation = entry?.runtime_generation;
@@ -210,8 +348,119 @@ async function connect() {
   headers = {'Content-Type':'application/json', Authorization:authorization, 'X-CPA-Plugin-Generation':String(generation)};
   if (entry.artifact_sha256) headers['X-CPA-Plugin-SHA256'] = entry.artifact_sha256;
   await loadPage();
+}
+
+function showWorkspace(signal) {
+  signal.throwIfAborted();
   $('login').hidden = true;
   $('session').hidden = $('workspace').hidden = false;
+}
+
+function forget(expected) {
+  // 清除不随登录或离页取消；空版本阻止在途保存写回。
+  return replaceSlot(expected, {rev:crypto.randomUUID()}, new AbortController().signal);
+}
+
+function logout(expected, hint = '') {
+  clear();
+  return run(async signal => {
+    $('forget').disabled = true;
+    try {
+      channel?.postMessage({rev:expected});
+    } catch {
+      channel = null;
+    }
+
+    const reminder = '请同时关闭其他已打开的插件页。';
+    let removed;
+    try {
+      removed = await forget(expected);
+    } catch {
+      throw {hint:hint + clearWarning + reminder};
+    }
+    signal.throwIfAborted();
+    if (!removed) return hint + changedWarning;
+    $('remember').disabled = !canRemember();
+    knownRev = undefined;
+    return hint + '已清除记住的密码。' + reminder;
+  });
+}
+
+function canRemember() {
+  return self.isSecureContext && crypto.subtle && crypto.randomUUID;
+}
+
+async function restore(signal) {
+  const unavailable = '此环境无法记住密码，请手动连接。';
+  if (!canRemember()) return unavailable;
+
+  let slot;
+  try {
+    slot = await readSlot(signal);
+  } catch {
+    return unavailable;
+  }
+  signal.throwIfAborted();
+  $('remember').disabled = false;
+  if (slot === null || (slotRev(slot) && Object.keys(slot).length === 1)) return;
+
+  activeRev = knownRev = slotRev(slot);
+  let secret;
+  try {
+    secret = await unseal(slot);
+  } catch {
+    throw {damaged:true, hint:'无法解密已记住的密码，请手动连接。'};
+  }
+  await connect(secret, signal);
+  showWorkspace(signal);
+}
+
+async function saveLogin(secret, expected, signal) {
+  try {
+    const slot = await seal(secret);
+    signal.throwIfAborted();
+    const saved = await replaceSlot(expected, slot, signal);
+    signal.throwIfAborted();
+    if (!saved) return '已连接，保存记录已变更，未能记住此密码。';
+    activeRev = knownRev = slot.rev;
+  } catch {
+    return saveWarning;
+  }
+}
+
+async function manual(signal) {
+  const secret = $('management').value;
+  const remember = $('remember').checked && !$('remember').disabled;
+  $('management').value = '';
+  $('remember').checked = false;
+
+  let expected, warning;
+  if (remember) {
+    try {
+      expected = slotRev(await readSlot(signal));
+    } catch {
+      warning = saveWarning;
+    }
+  } else if (knownRev !== undefined) {
+    try {
+      const removed = await forget(knownRev);
+      signal.throwIfAborted();
+      if (removed) knownRev = undefined;
+      else warning = changedWarning;
+    } catch {
+      warning = clearWarning;
+    }
+  }
+
+  try {
+    await connect(secret, signal);
+  } catch (error) {
+    if (remember || !warning) throw error;
+    throw {hint:(error.hint || '连接未完成。') + warning};
+  }
+  if (remember && !warning) warning = await saveLogin(secret, expected, signal);
+  showWorkspace(signal);
+  return warning;
 }
 
 async function call(op, args = {}) {
@@ -262,9 +511,12 @@ function eventRow(event) {
 }
 
 async function loadPage(cursor) {
+  const {signal} = pending;
   const submit = cursor === undefined;
   const query = submit ? criteria() : filter;
   const page = await call('list', {filter:{...query, cursor:cursor ?? ''}});
+  signal.throwIfAborted();
+  if (page.error || (page.events !== null && !Array.isArray(page.events))) throw {hint:'查询结果无效，请检查插件状态。'};
   const rows = (page.events || []).map(eventRow);
   filter = query;
   if (submit) cursors = [''];
@@ -317,13 +569,29 @@ async function saveSettings(confirm) {
 
 const local = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
 const trusted = location.protocol === 'https:' || (location.protocol === 'http:' && local);
-if (trusted && self.origin === location.origin) $('credentials').hidden = false;
-else notify('请使用可信同源 HTTPS 或本地隧道打开独立标签页。', true);
-$('connect').onclick = () => {
-  if ($('management').reportValidity()) run(connect);
-};
-$('credentials').onkeydown = event => { if (event.key === 'Enter') $('connect').click(); };
-$('logout').onclick = clear;
+$('remember').checked = false;
+if (trusted && self.origin === location.origin) {
+  $('credentials').hidden = $('forget').hidden = false;
+  $('connect').onclick = () => {
+    if ($('management').reportValidity()) run(manual);
+  };
+  $('management').onkeydown = event => { if (event.key === 'Enter') $('connect').click(); };
+  $('logout').onclick = $('forget').onclick = () => logout();
+  try {
+    channel = new BroadcastChannel(channelName);
+    channel.onmessage = ({data}) => {
+      if ($('forget').disabled) return;
+      if (data.rev !== undefined && data.rev !== activeRev) return;
+      clear();
+      notify('其他页面已发起清除，请手动连接。');
+    };
+  } catch {
+    channel = null;
+  }
+  run(restore);
+} else {
+  notify('请使用可信同源 HTTPS 或本地隧道打开独立标签页。', true);
+}
 window.addEventListener('pagehide', clear);
 $('search').onclick = () => run(() => loadPage());
 $('reset').onclick = () => { resetFilters(); $('search').click(); };
