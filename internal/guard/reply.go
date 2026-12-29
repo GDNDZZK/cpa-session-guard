@@ -22,7 +22,7 @@ func unavailable() api.RequestInterceptResponse {
 	return terminate(http.StatusServiceUnavailable, jsonMedia, []byte(`{"error":{"code":"guard_unavailable"}}`))
 }
 
-func reply(t *Turn, s Settings) api.RequestInterceptResponse {
+func reply(t *Turn, s Settings, window int64) api.RequestInterceptResponse {
 	switch s.Mode {
 	case modeBlock:
 		return terminate(http.StatusBadRequest, jsonMedia, []byte(`{"error":{"code":"session_flagged"}}`))
@@ -31,9 +31,9 @@ func reply(t *Turn, s Settings) api.RequestInterceptResponse {
 			s.Warning = defaultWarning
 		}
 		if t.Endpoint == chatPath {
-			return chatWarning(t, s.Warning)
+			return chatWarning(t, s.Warning, window)
 		}
-		return responsesWarning(t, s.Warning)
+		return responsesWarning(t, s.Warning, window)
 	default:
 		return unavailable()
 	}
@@ -70,23 +70,33 @@ func streamReply(events ...payload) api.RequestInterceptResponse {
 	return terminate(http.StatusOK, "text/event-stream", body)
 }
 
-func chatWarning(t *Turn, text string) api.RequestInterceptResponse {
+func chatWarning(t *Turn, text string, window int64) api.RequestInterceptResponse {
 	id, created := "chatcmpl-local-"+rand.Text(), time.Now().Unix()
 	completion := func(object string, choice payload) payload {
-		choice["index"] = 0
-		return payload{"id": id, "object": object, "created": created, "model": t.Key.Model, "choices": []payload{choice}}
+		choices := []payload{}
+		if choice != nil {
+			choice["index"] = 0
+			choices = append(choices, choice)
+		}
+		return payload{"id": id, "object": object, "created": created, "model": t.Key.Model, "choices": choices}
 	}
 	message := payload{"role": "assistant", "content": text}
+	usage := payload{"prompt_tokens": window, "completion_tokens": 0, "total_tokens": window}
 	if !t.Stream {
-		return objectReply(completion("chat.completion", payload{"message": message, "finish_reason": "stop"}))
+		final := completion("chat.completion", payload{"message": message, "finish_reason": "stop"})
+		final["usage"] = usage
+		return objectReply(final)
 	}
+	final := completion("chat.completion.chunk", nil)
+	final["usage"] = usage
 	return streamReply(
 		completion("chat.completion.chunk", payload{"delta": message, "finish_reason": nil}),
 		completion("chat.completion.chunk", payload{"delta": payload{}, "finish_reason": "stop"}),
+		final,
 	)
 }
 
-func responsesWarning(t *Turn, text string) api.RequestInterceptResponse {
+func responsesWarning(t *Turn, text string, window int64) api.RequestInterceptResponse {
 	id, created := "resp_local_"+rand.Text(), time.Now().Unix()
 	itemID := "msg_local_" + rand.Text()
 	response := func(status string, output []payload) payload {
@@ -100,6 +110,7 @@ func responsesWarning(t *Turn, text string) api.RequestInterceptResponse {
 	}
 	item := message("completed", []payload{part(text)})
 	final := response("completed", []payload{item})
+	final["usage"] = payload{"input_tokens": window, "output_tokens": 0, "total_tokens": window}
 	if !t.Stream {
 		return objectReply(final)
 	}

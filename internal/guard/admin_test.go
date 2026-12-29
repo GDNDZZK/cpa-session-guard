@@ -30,7 +30,7 @@ func adminConfig(t *testing.T) Config {
 
 func openAdmin(t *testing.T, cfg Config) *Guard {
 	t.Helper()
-	g, err := New(cfg)
+	g, err := New(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

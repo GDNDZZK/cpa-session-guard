@@ -13,6 +13,10 @@ body { margin:0 auto; padding:clamp(12px,3vw,38px); max-width:1520px; color:var(
 header, footer, .row { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
 header, footer { justify-content:space-between }
 header { margin-bottom:20px }
+/* CPA 在嵌入页右上方悬浮显示工具栏。 */
+body > header { justify-content:flex-start; padding-inline-end:240px }
+@media(max-width:1000px){ body > header { flex-direction:column; align-items:flex-start; padding-inline-end:0 } }
+@media(max-width:560px){ body > header { padding-top:56px } }
 h1, h2, p { margin:0 }
 h1 { font-size:21px; letter-spacing:.02em }
 h1 span, a { color:var(--accent) }
@@ -104,6 +108,7 @@ pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:60vh; overflow:au
   <header><h2 id="settingsTitle">防护设置</h2><small id="revision"></small></header>
   <div class="stack">
     <label>命中响应<select id="mode"><option value="warning">警告 · 本地助手消息（200）</option><option value="block">阻止 · 本地错误（400）</option></select></label>
+    <p id="warningHint" hidden>警告会模拟满窗口用量，中转可能计费；是否压缩由客户端决定。</p>
     <label>警告文本（1–1024 个字符）<textarea id="warning" rows="4" required autocomplete="off"></textarea></label>
     <label>全库快照上限<input id="maximum" type="number" min="1" step="1" required></label>
     <p>超额时优先清理最早创建的快照，不删除标记、版本索引或审计流水。</p>
@@ -131,7 +136,7 @@ const storeName = 'login', slotName = 'current', storageTimeout = 3000;
 const channelName = 'cpa-session-guard-logout';
 const cipher = {name:'AES-GCM', length:256}, ivLength = 12, tagLength = 128;
 const clearWarning = '密码可能仍已保存，请清除此站点数据后再关闭。这也会删除 CPA 等同源应用的本地数据。';
-const saveWarning = '已连接，未能记住密码。';
+const saveWarning = '已连接，无法确认密码是否已保存。如需移除，请点「退出并清除」。';
 const changedWarning = '保存记录已变更，未清除新记录。';
 const unauthorized = 401, forbidden = 403, notFound = 404, conflict = 409;
 
@@ -541,11 +546,16 @@ async function openVersion(id) {
   $('detail').showModal();
 }
 
+function syncWarningHint() {
+  $('warningHint').hidden = $('mode').value !== 'warning';
+}
+
 function showSettings(previousLimit) {
   const confirm = previousLimit !== undefined;
   const settings = preview.settings;
   $('revision').textContent = `修订 ${settings.revision} · ${preview.count} 份快照`;
   $('mode').value = settings.mode;
+  syncWarningHint();
   $('warning').value = settings.warning;
   $('maximum').value = settings.max_snapshots;
   $('mode').disabled = $('warning').disabled = $('maximum').disabled = confirm;
@@ -603,6 +613,7 @@ $('settings').onclick = () => run(async () => {
   showSettings();
   $('editor').showModal();
 });
+$('mode').onchange = syncWarningHint;
 $('preview').onclick = () => {
   const warning = $('warning').value;
   const invalid = !warning.trim() || [...warning].length > 1024;

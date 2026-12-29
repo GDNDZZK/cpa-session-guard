@@ -25,8 +25,10 @@ const (
 )
 
 type Guard struct {
-	cfg     Config
-	backend Backend
+	cfg          Config
+	backend      Backend
+	lookup       func(string) (int64, error)
+	fallbackOnce sync.Once
 
 	mu      sync.Mutex
 	pending map[string]*pendingTurn
@@ -55,8 +57,11 @@ type pendingTurn struct {
 
 var sessionField = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-func New(cfg Config) (*Guard, error) {
-	g := &Guard{cfg: cfg}
+func New(cfg Config, lookup func(string) (int64, error)) (*Guard, error) {
+	if cfg.WarningContextFallback == 0 {
+		cfg.WarningContextFallback = DefaultWarningContextFallback
+	}
+	g := &Guard{cfg: cfg, lookup: lookup}
 	if !cfg.Active {
 		return g, nil
 	}
@@ -147,12 +152,37 @@ func (g *Guard) Before(r api.RequestInterceptRequest) api.RequestInterceptRespon
 		return unavailable()
 	}
 	if hit {
-		return reply(t, s)
+		var window int64
+		if s.Mode == modeWarning {
+			window = g.warningWindow(t.Key.Model)
+		}
+		return reply(t, s, window)
 	}
 	if !g.register(t) {
 		return unavailable()
 	}
 	return api.RequestInterceptResponse{}
+}
+
+func (g *Guard) warningWindow(model string) (n int64) {
+	n = g.cfg.WarningContextFallback
+	resolved := false
+	defer func() {
+		if recover() != nil || !resolved {
+			g.fallbackOnce.Do(func() {
+				log.Print("session guard: context window unavailable; using warning fallback")
+			})
+		}
+	}()
+
+	if g.lookup != nil {
+		window, err := g.lookup(model)
+		resolved = err == nil && window > 0
+		if resolved {
+			return window
+		}
+	}
+	return n
 }
 
 func (g *Guard) register(t *Turn) bool {

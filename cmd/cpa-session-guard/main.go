@@ -45,7 +45,7 @@ func dispatch(call *wire.Call) (result *wire.Result, err error) {
 		if call.Borrow(&in) != nil {
 			return nil, guard.ErrInvalid
 		}
-		reg, err := configure(in)
+		reg, err := configure(in, call.HostClient())
 		if err != nil {
 			return nil, err
 		}

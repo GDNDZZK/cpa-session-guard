@@ -42,6 +42,7 @@ const (
 	managementKey  = "synthetic-management"
 	sessionHeader  = "Session_id"
 	model          = "test-codex"
+	modelWindow    = 123456
 	system         = "synthetic-system-marker"
 	promptMarker   = "synthetic-prompt-marker"
 	prompt         = `  { "note": "` + promptMarker + `" }  `
@@ -191,6 +192,7 @@ api-keys:
       models:
         - name: gpt-5-codex
           alias: %q
+          max-context-length: %d
         - name: gpt-5-codex
           alias: other-model
 plugins:
@@ -211,7 +213,7 @@ func (h *host) start(enabled bool) func() {
 	h.url = "http://" + listener.Addr().String()
 	port := listener.Addr().(*net.TCPAddr).Port
 	check(t, listener.Close())
-	cfg := fmt.Sprintf(config, port, managementKey, accessKey, filepath.Join(h.dir, "auth"), h.upstream, model, filepath.Join(h.dir, "plugins"), enabled, sessionHeader)
+	cfg := fmt.Sprintf(config, port, managementKey, accessKey, filepath.Join(h.dir, "auth"), h.upstream, model, modelWindow, filepath.Join(h.dir, "plugins"), enabled, sessionHeader)
 	path := filepath.Join(h.dir, "config.yaml")
 	check(t, os.WriteFile(path, []byte(cfg), 0600))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -364,6 +366,14 @@ func (r result) expect(t *testing.T, status int, kind string, markers ...string)
 		}
 	}
 	return r.body
+}
+
+func (r result) expectError(t *testing.T, status int, kind string, markers ...string) {
+	t.Helper()
+	r.expect(t, status, kind, markers...)
+	if strings.Contains(r.body, `"usage"`) || strings.Contains(r.body, warning) {
+		t.Fatal("unexpected usage or warning in error response")
+	}
 }
 
 type plugin struct {
@@ -579,26 +589,161 @@ func checkDelta(t *testing.T, snapshot string) {
 	}
 }
 
+type warningObject struct {
+	ID, Model, Object, Status string
+	Created                   int64
+	Usage                     map[string]json.RawMessage
+	Choices                   []struct {
+		Finish         string `json:"finish_reason"`
+		Message, Delta struct{ Role, Content string }
+	}
+	Output []struct {
+		ID, Role, Status string
+		Content          []struct{ Text string }
+	}
+}
+
+func checkWarningUsage(t *testing.T, r result, q turn, window int64) {
+	t.Helper()
+	var final warningObject
+	if !q.stream {
+		r.expect(t, http.StatusOK, jsonType, warning)
+		check(t, json.Unmarshal([]byte(r.body), &final))
+	} else {
+		r.expect(t, http.StatusOK, sseType, warning)
+		body, ok := strings.CutSuffix(r.body, frameEnd)
+		if !ok {
+			t.Fatal("unterminated SSE frame")
+		}
+		frames := strings.Split(body, frameEnd)
+		if q.path == chat {
+			final = chatUsageChunk(t, frames)
+		} else {
+			final = completedResponse(t, frames)
+		}
+	}
+
+	if final.ID == "" || final.Model != q.model {
+		t.Fatalf("%s: missing ID or wrong model", q.path)
+	}
+	if got := strings.Count(r.body, `"usage"`); got != 1 {
+		t.Fatalf("%s stream=%t: got %d usage fields, want one", q.path, q.stream, got)
+	}
+
+	input, output := "input_tokens", "output_tokens"
+	if q.path == chat {
+		input, output = "prompt_tokens", "completion_tokens"
+	}
+	u, n := final.Usage, strconv.FormatInt(window, 10)
+	if len(u) != 3 || string(u[input]) != n || string(u[output]) != "0" || string(u["total_tokens"]) != n {
+		t.Fatalf("%s stream=%t: got usage %s, want window %d and zero output", q.path, q.stream, u, window)
+	}
+
+	if q.path == responses {
+		if final.Object != "response" || final.Status != "completed" || len(final.Output) != 1 {
+			t.Fatal("invalid completed response")
+		}
+		item := final.Output[0]
+		if item.ID == "" || item.Role != "assistant" || item.Status != "completed" {
+			t.Fatal("invalid Responses output item")
+		}
+		if len(item.Content) != 1 || item.Content[0].Text != warning {
+			t.Fatal("wrong Responses warning")
+		}
+	} else if !q.stream {
+		if final.Object != "chat.completion" || len(final.Choices) != 1 || final.Choices[0].Finish != "stop" {
+			t.Fatal("invalid Chat completion")
+		}
+		msg := final.Choices[0].Message
+		if msg.Role != "assistant" || msg.Content != warning {
+			t.Fatal("wrong Chat warning")
+		}
+	}
+}
+
+func chatUsageChunk(t *testing.T, frames []string) warningObject {
+	t.Helper()
+	if len(frames) != 4 || frames[3] != data+"[DONE]" {
+		t.Fatal("expected Chat content, stop, usage and [DONE]")
+	}
+	var chunks [3]warningObject
+	for i := range chunks {
+		raw, ok := strings.CutPrefix(frames[i], data)
+		if !ok {
+			t.Fatalf("missing Chat data at frame %d", i)
+		}
+		check(t, json.Unmarshal([]byte(raw), &chunks[i]))
+		c := chunks[i]
+		if c.Object != "chat.completion.chunk" || c.ID != chunks[0].ID || c.Model != chunks[0].Model || c.Created != chunks[0].Created {
+			t.Fatalf("inconsistent Chat chunk %d", i)
+		}
+	}
+	first, stop, usage := chunks[0], chunks[1], chunks[2]
+	if first.Created <= 0 || len(first.Choices) != 1 || len(stop.Choices) != 1 || stop.Choices[0].Finish != "stop" {
+		t.Fatal("invalid Chat content or stop chunk")
+	}
+	msg := first.Choices[0].Delta
+	if msg.Role != "assistant" || msg.Content != warning || usage.Choices == nil || len(usage.Choices) != 0 {
+		t.Fatal("expected Chat warning followed by a separate usage chunk with empty choices")
+	}
+	return usage
+}
+
+func completedResponse(t *testing.T, frames []string) warningObject {
+	t.Helper()
+	kinds := [...]string{
+		"created", "output_item.added", "content_part.added", "output_text.delta",
+		"output_text.done", "content_part.done", "output_item.done", "completed",
+	}
+	if len(frames) != len(kinds) {
+		t.Fatalf("got %d Responses events, want %d", len(frames), len(kinds))
+	}
+	var events [len(kinds)]struct {
+		Type, Delta string
+		Sequence    *int   `json:"sequence_number"`
+		ItemID      string `json:"item_id"`
+		Response    warningObject
+	}
+	for i, kind := range kinds {
+		name := "response." + kind
+		raw, ok := strings.CutPrefix(frames[i], "event: "+name+"\n"+data)
+		if !ok {
+			t.Fatalf("expected %s at event %d", name, i)
+		}
+		e := &events[i]
+		check(t, json.Unmarshal([]byte(raw), e))
+		if e.Type != name || e.Sequence == nil || *e.Sequence != i {
+			t.Fatalf("invalid Responses event %d", i)
+		}
+	}
+
+	created, text, final := events[0].Response, events[3], events[7].Response
+	if created.ID != final.ID || created.Model != final.Model || created.Status != "in_progress" {
+		t.Fatal("inconsistent Responses start and end")
+	}
+	if text.Delta != warning || len(final.Output) != 1 || text.ItemID != final.Output[0].ID {
+		t.Fatal("inconsistent Responses warning delta")
+	}
+	return final
+}
+
 func (h *host) checkWarnings() {
 	t := h.t
 	for _, path := range []string{chat, responses} {
-		q := turn{path, primarySession, model, system, false}
-		h.send(q, success, 0).expect(t, http.StatusOK, jsonType, warning, `"role":"assistant"`)
-		q.stream = true
-		r := h.send(q, success, 0)
-		if path == chat {
-			r.expect(t, http.StatusOK, sseType, warning, `"finish_reason":"stop"`)
-			if !strings.HasSuffix(r.body, "data: [DONE]"+frameEnd) {
-				t.Fatal("missing Chat terminator")
-			}
-			continue
-		}
-		r.expect(t, http.StatusOK, sseType, warning, deltaType)
-		frames := strings.Split(strings.TrimSuffix(r.body, frameEnd), frameEnd)
-		if !strings.Contains(frames[len(frames)-1], `"type":"response.completed"`) {
-			t.Fatal("missing Responses terminator")
+		for _, stream := range []bool{false, true} {
+			q := turn{path, primarySession, model, system, stream}
+			checkWarningUsage(t, h.send(q, success, 0), q, modelWindow)
 		}
 	}
+
+	q := turn{chat, primarySession, model, system, true}
+	body := fmt.Sprintf(`{"model":%q,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"system","content":%q},{"role":"user","content":%q}]}`, q.model, q.system, prompt)
+	start := h.calls.Load()
+	r := h.request(q.path, accessKey, body, map[string]string{sessionHeader: q.session})
+	if h.calls.Load() != start {
+		t.Fatal("Chat include_usage request reached upstream")
+	}
+	checkWarningUsage(t, r, q, modelWindow)
 }
 
 func (h *host) setBlock() {
@@ -620,7 +765,7 @@ func (h *host) checkBlocks() {
 	for _, path := range []string{chat, responses} {
 		for _, stream := range []bool{false, true} {
 			q := turn{path, primarySession, model, system, stream}
-			h.send(q, success, 0).expect(h.t, http.StatusBadRequest, jsonType, `"code":"session_flagged"`)
+			h.send(q, success, 0).expectError(h.t, http.StatusBadRequest, jsonType, `"code":"session_flagged"`)
 		}
 	}
 }
@@ -675,21 +820,26 @@ func TestCPA8139(t *testing.T) {
 
 	q := turn{responses, primarySession, model, system, false}
 	h.send(q, success, 1).expect(t, http.StatusOK, jsonType, normal)
-	h.send(q, policy, 1).expect(t, http.StatusBadRequest, jsonType, policyCode)
+	h.send(q, policy, 1).expectError(t, http.StatusBadRequest, jsonType, policyCode)
 	version := h.waitFlag(q)
 	h.checkManagement()
 	original := h.viewOriginal(q, version)
 	h.checkWarnings()
 
+	summary := q
+	summary.system = "Summarize the conversation."
+	h.send(summary, success, 1).expect(t, http.StatusOK, jsonType, normal)
+	checkWarningUsage(t, h.send(q, success, 0), q, modelWindow)
+
 	before := turn{chat, "sse-before", model, system, true}
-	h.send(before, early, 1).expect(t, http.StatusBadRequest, jsonType, policyCode)
+	h.send(before, early, 1).expectError(t, http.StatusBadRequest, jsonType, policyCode)
 	h.viewOriginal(before, h.waitFlag(before))
-	h.send(before, success, 0).expect(t, http.StatusOK, sseType, warning)
+	checkWarningUsage(t, h.send(before, success, 0), before, modelWindow)
 
 	mid := turn{responses, "sse-mid", model, system, true}
-	h.send(mid, late, 1).expect(t, http.StatusOK, sseType, partial, "event: error", policyCode)
+	h.send(mid, late, 1).expectError(t, http.StatusOK, sseType, partial, "event: error", policyCode)
 	checkDelta(t, h.viewOriginal(mid, h.waitFlag(mid)))
-	h.send(mid, success, 0).expect(t, http.StatusOK, sseType, warning)
+	checkWarningUsage(t, h.send(mid, success, 0), mid, modelWindow)
 
 	h.setBlock()
 	h.checkBlocks()

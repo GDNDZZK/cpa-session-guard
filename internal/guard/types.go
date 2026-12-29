@@ -14,9 +14,12 @@ var (
 	ErrUnavailable = errors.New("guard unavailable")
 )
 
+const DefaultWarningContextFallback int64 = 1_000_000
+
 type Config struct {
-	Root, SessionHeader string
-	Active, Audit       bool
+	Root, SessionHeader    string
+	Active, Audit          bool
+	WarningContextFallback int64
 }
 
 type Key struct {

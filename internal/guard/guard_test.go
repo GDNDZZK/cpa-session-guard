@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"reflect"
 	"slices"
@@ -67,52 +68,96 @@ func TestModes(t *testing.T) {
 		r      api.RequestInterceptResponse
 		status int
 		code   string
-	}{{reply(turn, Settings{Mode: modeBlock}), http.StatusBadRequest, "session_flagged"}, {unavailable(), http.StatusServiceUnavailable, "guard_unavailable"}} {
+	}{
+		{reply(turn, Settings{Mode: modeBlock}, 0), http.StatusBadRequest, "session_flagged"},
+		{unavailable(), http.StatusServiceUnavailable, "guard_unavailable"},
+	} {
 		if !tc.r.Terminate || tc.r.StatusCode != tc.status || string(tc.r.ResponseBody) != `{"error":{"code":"`+tc.code+`"}}` {
 			t.Fatal("incorrect local error")
 		}
 	}
+	const window = 123456
 	const custom = "notice\n\ndata: [DONE]\n\"ok\""
 	for _, path := range []string{chatPath, responsesPath} {
 		turn.Endpoint = path
 		turn.Stream = false
-		r := reply(turn, Settings{Mode: modeWarning})
-		if !r.Terminate || r.StatusCode != http.StatusOK || r.ResponseHeaders.Get("Content-Type") != jsonMedia {
-			t.Fatal("missing local JSON response")
-		}
+		r := reply(turn, Settings{Mode: modeWarning}, window)
+		checkWarning(t, r, jsonMedia)
 		obj, ok := uniqueObject(r.ResponseBody)
-		if !ok || obj["usage"] != nil || obj["model"] != turn.Key.Model || !bytes.Contains(r.ResponseBody, []byte(defaultWarning)) {
-			t.Fatal("invalid warning")
+		if !ok || obj["model"] != turn.Key.Model || !reflect.DeepEqual(obj["usage"], wantUsage(path, window)) {
+			t.Fatalf("invalid %s warning: %s", path, r.ResponseBody)
 		}
 		turn.Stream = true
-		r = reply(turn, Settings{Mode: modeWarning, Warning: custom})
-		if !r.Terminate || r.StatusCode != http.StatusOK || r.ResponseHeaders.Get("Content-Type") != "text/event-stream" {
-			t.Fatal("missing local stream")
-		}
+		r = reply(turn, Settings{Mode: modeWarning, Warning: custom}, window)
+		checkWarning(t, r, "text/event-stream")
 		frames := strings.Split(strings.TrimSuffix(string(r.ResponseBody), "\n\n"), "\n\n")
 		if path == chatPath {
-			if obj["object"] != "chat.completion" || len(frames) != 3 || frames[2] != "data: [DONE]" {
-				t.Fatal("invalid Chat termination")
+			choice := obj["choices"].([]any)[0].(map[string]any)
+			message := map[string]any{"role": "assistant", "content": defaultWarning}
+			if obj["object"] != "chat.completion" || choice["finish_reason"] != "stop" || !reflect.DeepEqual(choice["message"], message) {
+				t.Fatal("invalid Chat completion")
 			}
-			first, ok := uniqueObject([]byte(strings.TrimPrefix(frames[0], "data: ")))
-			last, stopped := uniqueObject([]byte(strings.TrimPrefix(frames[1], "data: ")))
-			if !ok || !stopped || first["id"] != last["id"] || !strings.Contains(frames[1], `"finish_reason":"stop"`) {
-				t.Fatal("invalid Chat stream")
-			}
-			delta := first["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
-			if delta["content"] != custom || delta["role"] != "assistant" {
-				t.Fatal("invalid Chat delta")
-			}
+			checkChatStream(t, frames, custom, turn.Key.Model, window)
 			continue
 		}
-		if obj["object"] != "response" || obj["status"] != "completed" {
+		item := obj["output"].([]any)[0].(map[string]any)
+		part := item["content"].([]any)[0].(map[string]any)
+		if obj["object"] != "response" || obj["status"] != "completed" || item["role"] != "assistant" || part["text"] != defaultWarning {
 			t.Fatal("invalid Responses object")
 		}
-		checkResponseStream(t, frames, custom)
+		checkResponseStream(t, frames, custom, window)
 	}
 }
 
-func checkResponseStream(t *testing.T, frames []string, custom string) {
+func checkWarning(t *testing.T, r api.RequestInterceptResponse, media string) {
+	t.Helper()
+	if !r.Terminate || r.StatusCode != http.StatusOK {
+		t.Fatalf("expected local warning, got status %d", r.StatusCode)
+	}
+	if r.ResponseHeaders.Get("Content-Type") != media || r.ResponseHeaders.Get("Cache-Control") != "no-store" {
+		t.Fatal("invalid warning headers")
+	}
+	if bytes.Count(r.ResponseBody, []byte(`"usage":`)) != 1 {
+		t.Fatal("expected exactly one usage object")
+	}
+}
+
+func wantUsage(path string, window int64) map[string]any {
+	n := json.Number(fmt.Sprint(window))
+	if path == chatPath {
+		return map[string]any{"prompt_tokens": n, "completion_tokens": json.Number("0"), "total_tokens": n}
+	}
+	return map[string]any{"input_tokens": n, "output_tokens": json.Number("0"), "total_tokens": n}
+}
+
+func checkChatStream(t *testing.T, frames []string, custom, model string, window int64) {
+	t.Helper()
+	if len(frames) != 4 || frames[3] != "data: [DONE]" {
+		t.Fatal("invalid Chat termination")
+	}
+	var chunks [3]map[string]any
+	for i, frame := range frames[:3] {
+		data, found := strings.CutPrefix(frame, "data: ")
+		chunk, ok := uniqueObject([]byte(data))
+		if !found || !ok || chunk["object"] != "chat.completion.chunk" || chunk["model"] != model {
+			t.Fatalf("invalid Chat chunk %d", i)
+		}
+		chunks[i] = chunk
+		if chunk["id"] == nil || chunk["created"] == nil || chunk["id"] != chunks[0]["id"] || chunk["created"] != chunks[0]["created"] {
+			t.Fatalf("inconsistent Chat metadata in chunk %d", i)
+		}
+	}
+	delta := chunks[0]["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+	stop := chunks[1]["choices"].([]any)[0].(map[string]any)
+	if delta["content"] != custom || delta["role"] != "assistant" || stop["finish_reason"] != "stop" {
+		t.Fatal("invalid Chat delta or stop")
+	}
+	if !reflect.DeepEqual(chunks[2]["choices"], []any{}) || !reflect.DeepEqual(chunks[2]["usage"], wantUsage(chatPath, window)) {
+		t.Fatal("invalid Chat usage chunk")
+	}
+}
+
+func checkResponseStream(t *testing.T, frames []string, custom string, window int64) {
 	t.Helper()
 	kinds := []string{"created", "output_item.added", "content_part.added", "output_text.delta", "output_text.done", "content_part.done", "output_item.done", "completed"}
 	if len(frames) != len(kinds) {
@@ -130,6 +175,9 @@ func checkResponseStream(t *testing.T, frames []string, custom string) {
 	}
 	created := events[0]["response"].(map[string]any)
 	final := events[7]["response"].(map[string]any)
+	if !reflect.DeepEqual(final["usage"], wantUsage(responsesPath, window)) {
+		t.Fatal("invalid Responses usage")
+	}
 	item := final["output"].([]any)[0].(map[string]any)
 	part := item["content"].([]any)[0].(map[string]any)
 	if created["id"] != final["id"] || item["id"] != events[3]["item_id"] || !reflect.DeepEqual(item, events[6]["item"]) {
@@ -385,8 +433,101 @@ func TestGuardLimits(t *testing.T) {
 	}
 }
 
+func TestWarningWindow(t *testing.T) {
+	const (
+		catalog  = 128_000
+		fallback = 64_000
+	)
+	for _, tc := range []struct {
+		name   string
+		result func() (int64, error)
+		want   int64
+	}{
+		{"catalog", func() (int64, error) { return catalog, nil }, catalog},
+		{"nil", nil, fallback},
+		{"error", func() (int64, error) { return catalog, errors.New("PRIVATE") }, fallback},
+		{"zero", func() (int64, error) { return 0, nil }, fallback},
+		{"negative", func() (int64, error) { return -1, nil }, fallback},
+		{"panic", func() (int64, error) { panic("PRIVATE") }, fallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := storeConfig(t)
+			cfg.SessionHeader, cfg.Audit, cfg.WarningContextFallback = "Session_id", false, fallback
+			_, _, r := flowGuard(false)
+			r.Stream, r.RequestedModel = false, "PRIVATE-model"
+
+			var calls atomic.Int32
+			lookup := func(model string) (int64, error) {
+				calls.Add(1)
+				if model != r.RequestedModel {
+					t.Errorf("looked up %q instead of requested model", model)
+				}
+				return tc.result()
+			}
+			if tc.result == nil {
+				lookup = nil
+			}
+			g, err := New(cfg, lookup)
+			storeOK(t, err)
+			t.Cleanup(func() { storeOK(t, g.Close()) })
+			s := g.backend.(*Store)
+			if !reflect.DeepEqual(g.Before(r), api.RequestInterceptResponse{}) || calls.Load() != 0 {
+				t.Fatal("intercept or lookup on miss")
+			}
+			g.Complete(api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest, Error: codexFailure})
+			if calls.Load() != 0 {
+				t.Fatal("lookup on first failure")
+			}
+			storeExec(t, s, `UPDATE guard_settings SET mode='block'`)
+			r.RequestID = "block"
+			if hit := g.Before(r); hit.StatusCode != http.StatusBadRequest || calls.Load() != 0 {
+				t.Fatal("expected block without lookup")
+			}
+
+			storeExec(t, s, `UPDATE guard_settings SET mode='warning'`)
+			var logs bytes.Buffer
+			defer log.SetOutput(log.Writer())
+			log.SetOutput(&logs)
+			var hits [4]api.RequestInterceptResponse
+			var wg sync.WaitGroup
+			for i := range hits {
+				wg.Go(func() {
+					req := r
+					req.RequestID = fmt.Sprintf("warning-%d", i)
+					hits[i] = g.Before(req)
+				})
+			}
+			wg.Wait()
+			for _, hit := range hits {
+				checkWarning(t, hit, jsonMedia)
+				obj, ok := uniqueObject(hit.ResponseBody)
+				if !ok || !reflect.DeepEqual(obj["usage"], wantUsage(responsesPath, tc.want)) {
+					t.Fatalf("unexpected warning: %s", hit.ResponseBody)
+				}
+			}
+			if g.fault.Load() || (lookup != nil && calls.Load() != int32(len(hits))) {
+				t.Fatalf("fault=%t, lookups=%d", g.fault.Load(), calls.Load())
+			}
+			if tc.want == fallback {
+				if bytes.Count(logs.Bytes(), []byte("\n")) != 1 || strings.Contains(logs.String(), "PRIVATE") {
+					t.Fatal("expected one sanitized fallback warning")
+				}
+			} else if logs.Len() != 0 {
+				t.Fatal("unexpected log on successful lookup")
+			}
+
+			storeExec(t, s, `CREATE TEMP TRIGGER deny_hit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'denied'); END`)
+			before := calls.Load()
+			r.RequestID = "storage-fault"
+			if hit := g.Before(r); hit.StatusCode != http.StatusServiceUnavailable || calls.Load() != before {
+				t.Fatal("expected storage failure without lookup")
+			}
+		})
+	}
+}
+
 func TestGuardNew(t *testing.T) {
-	g, err := New(Config{})
+	g, err := New(Config{}, nil)
 	if err != nil || g.Close() != nil {
 		t.Fatal("inactive guard requires files")
 	}
@@ -394,12 +535,12 @@ func TestGuardNew(t *testing.T) {
 	cfg.Audit = false
 	for _, header := range []string{"Authorization", "proxy-authorization", "Cookie", "X-API-Key", "x-guard-operator", "X-MANAGEMENT-KEY"} {
 		cfg.SessionHeader = header
-		if _, err := New(cfg); !errors.Is(err, ErrInvalid) {
+		if _, err := New(cfg, nil); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("session header %s: expected rejection, got %v", header, err)
 		}
 	}
 	cfg.SessionHeader = "Session_id"
-	g, err = New(cfg)
+	g, err = New(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,9 +548,10 @@ func TestGuardNew(t *testing.T) {
 	g.Before(r)
 	g.Complete(api.RequestCompletion{RequestID: r.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest, Error: codexFailure})
 	r.RequestID = "hit"
-	if hit := g.Before(r); !hit.Terminate || hit.StatusCode != http.StatusOK {
-		t.Error("missing local warning")
-	}
+	hit := g.Before(r)
+	checkWarning(t, hit, "text/event-stream")
+	frames := strings.Split(strings.TrimSuffix(string(hit.ResponseBody), "\n\n"), "\n\n")
+	checkResponseStream(t, frames, defaultWarning, DefaultWarningContextFallback)
 	r.RequestID, r.RequestedModel = "pass", "different"
 	if g.Before(r).Terminate {
 		t.Error("blocked different model")

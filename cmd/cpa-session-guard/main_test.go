@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"maps"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/GDNDZZK/cpa-session-guard/internal/guard"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	wire "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi/v2"
 	api "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -23,6 +25,11 @@ type hostRegistration struct {
 
 func rpc(t *testing.T, method string, in, out any) error {
 	t.Helper()
+	return rpcWithHost(t, nil, method, in, out)
+}
+
+func rpcWithHost(t *testing.T, host wire.InvokeFunc, method string, in, out any) error {
+	t.Helper()
 	key, ok := wire.Lookup(wire.Plugin, method)
 	if !ok {
 		t.Fatalf("unknown ABI method: %s", method)
@@ -32,7 +39,7 @@ func rpc(t *testing.T, method string, in, out any) error {
 		t.Fatal(err)
 	}
 	defer frame.Expire()
-	reply, err := wire.Handle(frame, nil, dispatch)
+	reply, err := wire.Handle(frame, host, dispatch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,12 +73,19 @@ func TestRegistration(t *testing.T) {
 	fields := map[string]api.ConfigFieldType{}
 	for _, f := range info.ConfigFields {
 		fields[f.Name] = f.Type
+		if f.Name == "warning_context_fallback" && f.Default != guard.DefaultWarningContextFallback {
+			t.Fatalf("unexpected fallback metadata default: %v", f.Default)
+		}
 	}
 	wantFields := map[string]api.ConfigFieldType{
 		"active": api.ConfigFieldTypeBoolean, "audit": api.ConfigFieldTypeBoolean, "session_header": api.ConfigFieldTypeString,
+		"warning_context_fallback": api.ConfigFieldTypeInteger,
 	}
 	if !maps.Equal(fields, wantFields) {
 		t.Fatal("unexpected configuration fields")
+	}
+	if state.cfg.WarningContextFallback != guard.DefaultWarningContextFallback {
+		t.Fatal("missing context fallback default")
 	}
 	if !reg.Caps["management_api"] || reg.Caps["request_interceptor"] || reg.Caps["response_stream_interceptor"] {
 		t.Fatal("inactive instance must expose management only")
@@ -109,6 +123,15 @@ func TestRegistration(t *testing.T) {
 			t.Fatal("unsafe failed reconfiguration")
 		}
 	}
+	for _, bad := range []string{"0", "-1", "1.0", `"1"`, "true", "null", "2147483648", "18446744073709551616", "1\nwarning_context_fallback: 2"} {
+		raw := "warning_context_fallback: " + bad
+		if _, err := parseConfig([]byte(raw)); err != guard.ErrInvalid {
+			t.Fatalf("%q: expected invalid configuration, got %v", raw, err)
+		}
+		if err := rpc(t, pluginabi.MethodPluginReconfigure, configRequest(raw), &reg); err == nil || state.current != current {
+			t.Fatalf("%q: invalid reconfiguration changed the guard", raw)
+		}
+	}
 	var resp api.RequestInterceptResponse
 	invoke(t, pluginabi.MethodRequestInterceptBefore, map[string]any{"Body": true}, &resp)
 	if !resp.Terminate || resp.StatusCode != http.StatusServiceUnavailable || string(resp.ResponseBody) != `{"error":{"code":"guard_unavailable"}}` {
@@ -121,7 +144,8 @@ func TestRegistration(t *testing.T) {
 	}
 }
 
-func TestReconfigure(t *testing.T) {
+func prepareRoot(t *testing.T) string {
+	t.Helper()
 	root := filepath.Join(t.TempDir(), "guard")
 	t.Setenv(rootEnv, root)
 	t.Cleanup(shutdown)
@@ -144,6 +168,11 @@ func TestReconfigure(t *testing.T) {
 		}
 		write("keys/"+name+".key", key)
 	}
+	return root
+}
+
+func TestReconfigure(t *testing.T) {
+	root := prepareRoot(t)
 	const active = "active: true\nsession_header: X-Session-ID\n"
 	var reg hostRegistration
 	invoke(t, pluginabi.MethodPluginRegister, configRequest(active), &reg)
@@ -156,11 +185,17 @@ func TestReconfigure(t *testing.T) {
 		t.Fatal("invalid active capabilities or audit default")
 	}
 	current := state.current
+	custom := configRequest(active + "warning_context_fallback: 2147483647")
+	invoke(t, pluginabi.MethodPluginReconfigure, custom, &reg)
+	if state.current == current || state.cfg.WarningContextFallback != 2147483647 {
+		t.Fatal("fallback reconfiguration failed")
+	}
+	current = state.current
 	keyPath := filepath.Join(root, "keys", "audit.key")
 	if err := os.Chmod(keyPath, 0000); err != nil {
 		t.Fatal(err)
 	}
-	invoke(t, pluginabi.MethodPluginReconfigure, configRequest(active), &reg)
+	invoke(t, pluginabi.MethodPluginReconfigure, custom, &reg)
 	if state.current != current {
 		t.Fatal("repeated registration recreated the guard")
 	}
@@ -168,11 +203,14 @@ func TestReconfigure(t *testing.T) {
 	if err := rpc(t, pluginabi.MethodPluginReconfigure, audit, &reg); err == nil || state.current != current || state.cfg.Audit {
 		t.Fatal("failed reconfiguration replaced the guard")
 	}
+	if state.cfg.WarningContextFallback != 2147483647 {
+		t.Fatal("failed reconfiguration lost the previous fallback")
+	}
 	if err := os.Chmod(keyPath, 0600); err != nil {
 		t.Fatal(err)
 	}
 	invoke(t, pluginabi.MethodPluginReconfigure, audit, &reg)
-	if state.current == current || !state.cfg.Audit {
+	if state.current == current || !state.cfg.Audit || state.cfg.WarningContextFallback != guard.DefaultWarningContextFallback {
 		t.Fatal("audit reconfiguration failed")
 	}
 	current = state.current
@@ -198,5 +236,92 @@ func TestReconfigure(t *testing.T) {
 	invoke(t, pluginabi.MethodPluginReconfigure, configRequest("active: false"), &reg)
 	if state.cfg.Active || state.cfg.Audit || !reg.Caps["management_api"] {
 		t.Fatal("deactivation failed")
+	}
+}
+
+func TestCatalogWindow(t *testing.T) {
+	prepareRoot(t)
+	const model = "test-model"
+	const fallback = 32000
+	var calls int
+	var answer any
+	host := func(frame *wire.Frame, consume func(*wire.Frame) error) error {
+		calls++
+		if frame.Key.Direction != wire.Host || frame.Key.Name() != pluginabi.MethodHostModelCatalog || frame.Kind != wire.Request {
+			t.Fatalf("unexpected callback: %v", frame.Key)
+		}
+		var req map[string]any
+		if err := wire.Decode(frame, &req); err != nil || len(req) != 1 || req["model"] != model {
+			t.Fatalf("unexpected catalog request: %v (%v)", req, err)
+		}
+
+		kind := uint32(wire.Success)
+		_, failed := answer.(error)
+		if failed {
+			kind = wire.Failure
+		}
+		reply, err := wire.Encode(frame.Key, kind, answer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reply.Expire()
+		err = consume(reply)
+		if (err != nil) != failed {
+			t.Fatalf("unexpected catalog reply decode result: %v", err)
+		}
+		return err
+	}
+
+	cfg := configRequest("active: true\nsession_header: X-Session-ID\nwarning_context_fallback: 32000")
+	if err := rpcWithHost(t, host, pluginabi.MethodPluginRegister, cfg, &hostRegistration{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The registration frame has expired; later calls supply no callback.
+	req := api.RequestInterceptRequest{
+		RequestID: "first", RequestedModel: model, Model: "resolved-model", SourceFormat: "openai-response",
+		Headers: http.Header{"X-Session-ID": {"test-session"}}, Metadata: map[string]any{"request_path": "/v1/responses"},
+		Body: []byte(`{"instructions":"test","input":"hello","max_context_length":999}`),
+	}
+	var first api.RequestInterceptResponse
+	invoke(t, pluginabi.MethodRequestInterceptBefore, req, &first)
+	invoke(t, pluginabi.MethodRequestComplete, api.RequestCompletion{
+		RequestID: req.RequestID, Outcome: api.RequestCompletionFailed, StatusCode: http.StatusBadRequest,
+		Error: `{"error":{"code":"content_policy_violation"}}`,
+	}, &struct{}{})
+	if first.Terminate || calls != 0 {
+		t.Fatal("unexpected interception or lookup on the first request")
+	}
+
+	type entry = api.HostModelCatalogEntry
+	catalog := func(models ...entry) api.HostModelCatalogResponse {
+		return api.HostModelCatalogResponse{Models: models}
+	}
+	for _, tc := range []struct {
+		name   string
+		answer any
+		want   int64
+	}{
+		{"explicit", catalog(entry{ID: model, MaxContextLength: 123, ContextLength: 456}), 123},
+		{"context", catalog(entry{ID: model, MaxContextLength: -1, ContextLength: 456}), 456},
+		{"missing", catalog(), fallback},
+		{"alias", catalog(entry{ID: "TEST-MODEL", Name: model, ContextLength: 456}), fallback},
+		{"conflict", catalog(entry{ID: model, ContextLength: 123}, entry{ID: model, ContextLength: 456}), fallback},
+		{"limits", catalog(entry{ID: model, InputTokenLimit: 100, OutputTokenLimit: 200, ContextLength: -1}), fallback},
+		{"failure", pluginabi.NewError("catalog_error", "catalog unavailable"), fallback},
+		{"recovery", catalog(entry{ID: model, ContextLength: 789}), 789},
+	} {
+		answer = tc.answer
+		calls = 0
+		req.RequestID = tc.name
+		var resp api.RequestInterceptResponse
+		invoke(t, pluginabi.MethodRequestInterceptBefore, req, &resp)
+		if calls != 1 || !resp.Terminate || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: calls=%d terminate=%t status=%d", tc.name, calls, resp.Terminate, resp.StatusCode)
+		}
+		var body struct{ Usage map[string]int64 }
+		if err := json.Unmarshal(resp.ResponseBody, &body); err != nil || body.Usage["input_tokens"] != tc.want {
+			t.Fatalf("%s: usage=%v want %d (%v)", tc.name, body.Usage, tc.want, err)
+		}
 	}
 }
